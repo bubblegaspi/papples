@@ -1,0 +1,22 @@
+[package]
+name = "telon"
+version = "0.1.0"
+edition = "2024"
+description = "Fondos de pantalla con imágenes y vídeos para Wayland (wlr-layer-shell)"
+license = "MIT"
+
+[dependencies]
+calloop = "0.14"
+glow = "0.17"
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "webp", "rayon"] }
+khronos-egl = { version = "6", features = ["static"] }
+libc = "0.2"
+serde_json = "1"
+sha1_smol = "1"
+smithay-client-toolkit = { version = "0.21", features = ["system"] }
+wayland-client = "0.31"
+wayland-egl = "0.32"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+
+[profile.release]
+incremental = true
