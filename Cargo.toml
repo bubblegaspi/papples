@@ -1,5 +1,5 @@
 [package]
-name = "telon"
+name = "papples"
 version = "0.1.0"
 edition = "2024"
 description = "Fondos de pantalla con imágenes y vídeos para Wayland (wlr-layer-shell)"

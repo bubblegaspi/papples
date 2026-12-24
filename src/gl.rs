@@ -150,7 +150,7 @@ impl Gl {
     /// Contexto activo sin ninguna superficie: para texturas y vídeo.
     pub fn suelto(&self) {
         if let Err(e) = self.egl.make_current(self.pantalla, None, None, Some(self.contexto)) {
-            eprintln!("telon: eglMakeCurrent: {e}");
+            eprintln!("papples: eglMakeCurrent: {e}");
         }
     }
 

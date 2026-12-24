@@ -29,7 +29,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
-use telon::video::{Encargo, Video};
+use papples::video::{Encargo, Video};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_surface};
 use wayland_client::{Connection, QueueHandle};
@@ -134,20 +134,20 @@ pub fn correr() -> i32 {
         libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
     }
     let Ok(conexion) = Connection::connect_to_env() else {
-        eprintln!("telon: no hay una sesión de Wayland");
+        eprintln!("papples: no hay una sesión de Wayland");
         return crate::NO_INSISTIR;
     };
     let escucha = match orden::escuchar() {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("telon: {e}");
+            eprintln!("papples: {e}");
             return crate::NO_INSISTIR;
         }
     };
     match arrancar(conexion, escucha) {
         Ok(codigo) => codigo,
         Err(e) => {
-            eprintln!("telon: {e}");
+            eprintln!("papples: {e}");
             crate::NO_INSISTIR
         }
     }
@@ -226,7 +226,7 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
     }
     while app.fin.is_none() {
         if let Err(e) = eventos.dispatch(None, &mut app) {
-            eprintln!("telon: se perdió la conexión con el compositor: {e}");
+            eprintln!("papples: se perdió la conexión con el compositor: {e}");
             return Ok(crate::NO_INSISTIR);
         }
     }
@@ -237,7 +237,7 @@ impl App {
     // ---- órdenes
 
     fn conversar(&mut self, conexion: &mut std::os::unix::net::UnixStream) {
-        // Quien escribe es `telon`, que manda todo de una vez; el límite es por si se conecta otra cosa.
+        // Quien escribe es `papples`, que manda todo de una vez; el límite es por si se conecta otra cosa.
         let _ = conexion.set_nonblocking(false);
         let _ = conexion.set_read_timeout(Some(Duration::from_millis(200)));
         let _ = conexion.set_write_timeout(Some(Duration::from_millis(200)));
@@ -331,7 +331,7 @@ impl App {
                             lote.faltan.push((monitor, ruta));
                         }
                     }
-                    Err(e) => eprintln!("telon: {}: {e}", ruta.display()),
+                    Err(e) => eprintln!("papples: {}: {e}", ruta.display()),
                 }
             } else {
                 let (enviar, numero) = (self.llegadas.clone(), self.numero);
@@ -409,7 +409,7 @@ impl App {
                 let t = Rc::new(self.gl.textura(&pixeles, medida.0, medida.1));
                 l.listas.push((monitor, ruta, Fuente::Imagen(t)));
             }
-            Err(e) => eprintln!("telon: {e}"),
+            Err(e) => eprintln!("papples: {e}"),
         }
         self.estrenar();
     }
@@ -467,7 +467,7 @@ impl App {
                 && !suyos.is_empty()
             {
                 // Se queda el fondo que había.
-                eprintln!("telon: {}: {e}", p.ruta.display());
+                eprintln!("papples: {}: {e}", p.ruta.display());
                 l.listas.retain(|(m, _, _)| !suyos.contains(m));
             }
         }
@@ -520,7 +520,7 @@ impl App {
         s.frame(&self.qh, FrameCallbackData(s.clone()));
         match self.gl.dibujar(lienzo, previo, nuevo, paso, avance) {
             Ok(()) => c.esperando = Some(Instant::now()),
-            Err(e) => eprintln!("telon: {e}"),
+            Err(e) => eprintln!("papples: {e}"),
         }
     }
 
@@ -591,7 +591,7 @@ impl LayerShellHandler for App {
             Some(l) => l.medir(medida.0, medida.1),
             None => match self.gl.lienzo(capa.capa.wl_surface(), medida.0, medida.1) {
                 Ok(l) => capa.lienzo = Some(l),
-                Err(e) => return eprintln!("telon: {e}"),
+                Err(e) => return eprintln!("papples: {e}"),
             },
         }
         capa.esperando = None;
@@ -648,7 +648,7 @@ impl OutputHandler for App {
         if let Ok(nada) = Region::new(&self.compositor) {
             superficie.set_input_region(Some(nada.wl_region()));
         }
-        let capa = self.shell.create_layer_surface(qh, superficie, Layer::Background, Some("telon"), Some(&salida));
+        let capa = self.shell.create_layer_surface(qh, superficie, Layer::Background, Some("papples"), Some(&salida));
         capa.set_anchor(Anchor::all());
         capa.set_exclusive_zone(-1);
         capa.set_keyboard_interactivity(KeyboardInteractivity::None);

@@ -1,4 +1,4 @@
-//! `telon --cuadros <ruta> <ancho> <alto> <segundo>`: decodifica un vídeo para otro programa, como candado.
+//! `papples --cuadros <ruta> <ancho> <alto> <segundo>`: decodifica un vídeo para otro programa, como lockles.
 //!
 //! Así ese programa no carga mpv, ni se cae con él. Hablan por el socket que llega como entrada estándar:
 //!
@@ -17,7 +17,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use telon::video::{Encargo, Video};
+use papples::video::{Encargo, Video};
 use wayland_client::Connection;
 
 const TEXTURAS: usize = 3;

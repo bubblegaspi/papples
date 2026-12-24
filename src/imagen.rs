@@ -35,7 +35,7 @@ pub fn abrir(ruta: &Path, ancho: u32, alto: u32) -> Result<RgbaImage, String> {
 }
 
 fn carpeta() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/telon")
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/papples")
 }
 
 /// Dónde se guarda el primer cuadro de un vídeo. Cambia si cambia el vídeo.
@@ -64,7 +64,7 @@ pub fn guardar_cuadro(video: &Path, ancho: u32, alto: u32, pixeles: Vec<u8>) {
         Some(())
     };
     if guardar().is_none() {
-        eprintln!("telon: no se pudo guardar el primer cuadro de {}", video.display());
+        eprintln!("papples: no se pudo guardar el primer cuadro de {}", video.display());
     }
 }
 

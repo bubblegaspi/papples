@@ -1,4 +1,4 @@
-//! telon: fondos de pantalla con imágenes y vídeos.
+//! papples: fondos de pantalla con imágenes y vídeos.
 
 mod cuadros;
 mod demonio;
@@ -16,13 +16,13 @@ use std::time::{Duration, Instant};
 pub const NO_INSISTIR: i32 = 3;
 
 const AYUDA: &str = "\
-telon poner <monitor> <ruta> [<monitor> <ruta>...] [--paso <tipo>] [--dura <segundos>]
+papples poner <monitor> <ruta> [<monitor> <ruta>...] [--paso <tipo>] [--dura <segundos>]
       pone imágenes o vídeos; tipos: none, fade, grow, outer, wipe, wave, left, random
-telon probar [monitor] [--paso <tipo>] [--dura <segundos>]   repite la transición con el fondo actual
-telon pausar | seguir     detiene o sigue los vídeos
-telon estado              qué se ve en cada monitor (JSON)
-telon salir
-telon demonio             el proceso que dibuja; `poner` lo inicia si hace falta";
+papples probar [monitor] [--paso <tipo>] [--dura <segundos>]   repite la transición con el fondo actual
+papples pausar | seguir     detiene o sigue los vídeos
+papples estado              qué se ve en cada monitor (JSON)
+papples salir
+papples demonio             el proceso que dibuja; `poner` lo inicia si hace falta";
 
 fn main() -> ExitCode {
     let mut sueltos = Vec::new();
@@ -55,7 +55,7 @@ fn main() -> ExitCode {
             let (Some(ancho), Some(alto), Some(desde)) = (numero(1), numero(2), numero(3)) else { return ayuda() };
             let r = cuadros::servir(resto[0].as_ref(), (ancho as u32, alto as u32), desde);
             if let Err(e) = &r {
-                eprintln!("telon: cuadros: {e}");
+                eprintln!("papples: cuadros: {e}");
             }
             // SAFETY: como en `--dibujar`.
             unsafe { libc::_exit(r.is_err() as i32) }
@@ -67,7 +67,7 @@ fn main() -> ExitCode {
                 match std::fs::canonicalize(&par[1]) {
                     Ok(r) => fondos.insert(par[0].clone(), json!(r)),
                     Err(e) => {
-                        eprintln!("telon: {}: {e}", par[1]);
+                        eprintln!("papples: {}: {e}", par[1]);
                         return ExitCode::FAILURE;
                     }
                 };
@@ -97,11 +97,11 @@ fn responder(r: Result<Value, String>) -> ExitCode {
     match r {
         Ok(v) if v["ok"] == true => ExitCode::SUCCESS,
         Ok(v) => {
-            eprintln!("telon: {}", v["error"].as_str().unwrap_or("respuesta desconocida"));
+            eprintln!("papples: {}", v["error"].as_str().unwrap_or("respuesta desconocida"));
             ExitCode::FAILURE
         }
         Err(e) => {
-            eprintln!("telon: no responde ({e})");
+            eprintln!("papples: no responde ({e})");
             ExitCode::FAILURE
         }
     }
@@ -139,7 +139,7 @@ fn vigilar() -> ExitCode {
         match Command::new(&programa).arg("--dibujar").status().map(|e| e.code()) {
             Ok(Some(0)) => return ExitCode::SUCCESS,
             Ok(Some(NO_INSISTIR)) | Err(_) => return ExitCode::FAILURE,
-            Ok(codigo) => eprintln!("telon: se cayó ({codigo:?}), se lanza de nuevo"),
+            Ok(codigo) => eprintln!("papples: se cayó ({codigo:?}), se lanza de nuevo"),
         }
         caidas = if inicio.elapsed() < Duration::from_secs(10) { caidas + 1 } else { 1 };
         if caidas >= 5 {

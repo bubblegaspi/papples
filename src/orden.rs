@@ -1,4 +1,4 @@
-//! Cómo habla `telon` con el proceso que dibuja: una línea de JSON por un socket.
+//! Cómo habla `papples` con el proceso que dibuja: una línea de JSON por un socket.
 
 use crate::gl::Paso;
 use serde_json::{Value, json};
@@ -21,11 +21,11 @@ fn carpeta() -> PathBuf {
 }
 
 fn socket() -> PathBuf {
-    carpeta().join("telon.sock")
+    carpeta().join("papples.sock")
 }
 
 fn memoria() -> PathBuf {
-    carpeta().join("telon.json")
+    carpeta().join("papples.json")
 }
 
 impl Orden {
@@ -49,7 +49,7 @@ impl Orden {
     }
 }
 
-/// Falla si ya hay otro telon atendiendo.
+/// Falla si ya hay otro papples atendiendo.
 pub fn escuchar() -> Result<UnixListener, String> {
     if mandar(&json!({ "orden": "estado" })).is_ok() {
         return Err("ya está funcionando".into());
