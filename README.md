@@ -6,7 +6,7 @@ awww + mpvpaper con un solo proceso para todos los monitores.
 - Un vídeo ya visto aparece en unos 40 ms: se muestra su primer cuadro guardado (`~/.cache/telon`) y mpv sigue desde ahí.
 - Transiciones entre imágenes y vídeos, en cualquier combinación, con todos los monitores a la vez.
 - Los vídeos se decodifican en la tarjeta gráfica (nvdec, o vaapi) y se pausan cuando no se ven: pantalla bloqueada,
-  ventana en pantalla completa, monitor apagado.
+  ventana en pantalla completa, o un monitor que deja de pedir cuadros.
 - El mismo vídeo en dos monitores iguales se decodifica una vez.
 - Si se cae, vuelve solo con los mismos fondos; un monitor que se conecta recupera el suyo.
 
@@ -37,4 +37,6 @@ telon salir   # el que esté funcionando es el anterior; `theme restore` lo inic
 
 - `src/video.rs` (biblioteca): un vídeo de libmpv en su propio hilo, que entrega texturas a quien dibuja.
 - `src/demonio.rs`: superficies, órdenes, transiciones y pausas. `src/gl.rs`: EGL y el sombreador.
+- `src/cuadros.rs`: decodifica un vídeo para otro programa y le pasa los cuadros por la memoria de la tarjeta
+  (dmabuf). Lo usa candado, que así no carga mpv.
 - `src/imagen.rs`: imágenes y primeros cuadros. `src/hypr.rs`: bloqueo y pantalla completa. `src/orden.rs`: el socket.

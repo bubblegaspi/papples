@@ -3,6 +3,7 @@
 use glow::HasContext;
 use khronos_egl as egl;
 use std::ffi::c_void;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::Arc;
 use wayland_client::{Connection, Proxy, protocol::wl_surface::WlSurface};
 use wayland_egl::WlEglSurface;
@@ -21,6 +22,14 @@ pub struct Gl {
     pub gl: Arc<glow::Context>,
     programa: glow::Program,
     vacio: glow::VertexArray,
+}
+
+/// Cómo está guardada una textura exportada.
+pub struct Exportada {
+    pub formato: u32,
+    pub modificador: u64,
+    pub paso: u32,
+    pub inicio: u32,
 }
 
 struct Enviado(egl::Display, egl::Context);
@@ -164,6 +173,38 @@ impl Gl {
             let _ = egl.destroy_context(pantalla, contexto);
             r
         })
+    }
+
+    /// Hace que otro proceso pueda usar una textura: su descripción y el archivo que la representa.
+    pub fn exportar(&self, textura: glow::Texture) -> Result<(Exportada, OwnedFd), String> {
+        type Preguntar = extern "system" fn(*mut c_void, *mut c_void, *mut i32, *mut i32, *mut u64) -> u32;
+        type Exportar = extern "system" fn(*mut c_void, *mut c_void, *mut i32, *mut i32, *mut i32) -> u32;
+        let (preguntar, exportar) = (buscar("eglExportDMABUFImageQueryMESA"), buscar("eglExportDMABUFImageMESA"));
+        if preguntar.is_null() || exportar.is_null() {
+            return Err("falta EGL_MESA_image_dma_buf_export".into());
+        }
+        // SAFETY: son las funciones de la extensión, con su firma; y el nombre de la textura es válido.
+        let (preguntar, exportar, origen) = unsafe {
+            let origen = egl::ClientBuffer::from_ptr(textura.0.get() as usize as *mut c_void);
+            (std::mem::transmute::<*const c_void, Preguntar>(preguntar), std::mem::transmute::<*const c_void, Exportar>(exportar), origen)
+        };
+        const TEXTURA_2D: egl::Enum = 0x30B1;
+        let imagen = self
+            .egl
+            .create_image(self.pantalla, self.contexto, TEXTURA_2D, origen, &[egl::ATTRIB_NONE])
+            .map_err(|e| format!("eglCreateImage: {e}"))?;
+        let (pantalla, puntero) = (self.pantalla.as_ptr(), imagen.as_ptr());
+        let (mut formato, mut planos, mut modificador) = (0, 0, 0);
+        if preguntar(pantalla, puntero, &mut formato, &mut planos, &mut modificador) == 0 || planos != 1 {
+            return Err(format!("textura que no se puede exportar ({planos} planos)"));
+        }
+        let (mut fd, mut paso, mut inicio) = (-1, 0, 0);
+        if exportar(pantalla, puntero, &mut fd, &mut paso, &mut inicio) == 0 || fd < 0 {
+            return Err("eglExportDMABUFImageMESA".into());
+        }
+        // SAFETY: el descriptor es nuevo y no tiene otro dueño.
+        let archivo = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok((Exportada { formato: formato as u32, modificador, paso: paso as u32, inicio: inicio as u32 }, archivo))
     }
 
     pub fn lienzo(&self, superficie: &WlSurface, ancho: u32, alto: u32) -> Result<Lienzo, String> {

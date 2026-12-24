@@ -79,6 +79,8 @@ pub struct Encargo {
     pub ruta: PathBuf,
     pub ancho: u32,
     pub alto: u32,
+    /// Segundo en el que empieza la primera vuelta; las demás son enteras.
+    pub desde: f64,
     pub buscar: Buscar,
     /// Activa, en el hilo del vídeo, un contexto que comparta texturas con el de quien dibuja.
     pub activar: Box<dyn FnOnce() -> Result<(), String> + Send>,
@@ -206,7 +208,7 @@ unsafe fn esperar(gl: &glow::Context, valla: Option<Valla>) {
 
 /// El hilo de un vídeo.
 fn proyectar(encargo: Encargo, comun: &Mutex<Comun>, avisos: Sender<Mensaje>, recibir: &Receiver<Mensaje>) {
-    let Encargo { ruta, ancho, alto, buscar, activar, avisar, mut primero } = encargo;
+    let Encargo { ruta, ancho, alto, desde, buscar, activar, avisar, mut primero } = encargo;
     let fallar = |e: String| {
         abrir(comun).fallo = Some(e);
         avisar();
@@ -215,7 +217,7 @@ fn proyectar(encargo: Encargo, comun: &Mutex<Comun>, avisos: Sender<Mensaje>, re
         let _ = avisos.send(Mensaje::Mirar);
     });
     // SAFETY: `activar` deja un contexto activo en este hilo, del que no sale.
-    let motor = activar().and_then(|()| Motor::nuevo(unsafe { glow::Context::from_loader_function(buscar) }, buscar, &ruta, ancho, alto, mirar));
+    let motor = activar().and_then(|()| Motor::nuevo(unsafe { glow::Context::from_loader_function(buscar) }, buscar, &ruta, (ancho, alto), desde, mirar));
     let mut motor = match motor {
         Ok(m) => m,
         Err(e) => return fallar(e),
@@ -272,6 +274,7 @@ fn proyectar(encargo: Encargo, comun: &Mutex<Comun>, avisos: Sender<Mensaje>, re
         }
         if !empezo {
             empezo = true;
+            motor.volver_al_principio();
             motor.pausar(pausa);
         }
         avisar();
@@ -307,7 +310,7 @@ fn error(que: &str, codigo: c_int) -> String {
 }
 
 impl Motor {
-    fn nuevo(gl: glow::Context, buscar_gl: Buscar, ruta: &Path, ancho: u32, alto: u32, avisar: Avisar) -> Result<Self, String> {
+    fn nuevo(gl: glow::Context, buscar_gl: Buscar, ruta: &Path, (ancho, alto): (u32, u32), desde: f64, avisar: Avisar) -> Result<Self, String> {
         use std::os::unix::ffi::OsStrExt;
         let ruta = CString::new(ruta.as_os_str().as_bytes()).map_err(|_| "ruta con un carácter nulo")?;
         // mpv exige que los decimales lleven punto.
@@ -342,6 +345,8 @@ impl Motor {
                 // Una opción que esta versión no tenga no impide seguir.
                 mpv_set_option_string(mpv, nombre.as_ptr(), valor.as_ptr());
             }
+            let comienzo = CString::new(format!("{desde:.3}")).unwrap_or_default();
+            mpv_set_option_string(mpv, c"start".as_ptr(), comienzo.as_ptr());
             let r = mpv_initialize(mpv);
             if r < 0 {
                 mpv_terminate_destroy(mpv);
@@ -447,6 +452,12 @@ impl Motor {
             decodifica: self.propiedad(c"hwdec-current"),
             perdidos: self.propiedad(c"frame-drop-count"),
         }
+    }
+
+    /// Cada vuelta del bucle empieza en `start`: tras la primera, eso debe ser el principio.
+    fn volver_al_principio(&self) {
+        // SAFETY: `mpv` es válido.
+        unsafe { mpv_set_property_string(self.mpv, c"start".as_ptr(), c"none".as_ptr()) };
     }
 
     fn pausar(&self, si: bool) {

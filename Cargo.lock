@@ -1158,6 +1158,7 @@ dependencies = [
  "image",
  "khronos-egl",
  "libc",
+ "rustix",
  "serde_json",
  "sha1_smol",
  "smithay-client-toolkit",

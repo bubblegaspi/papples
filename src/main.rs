@@ -1,5 +1,6 @@
 //! telon: fondos de pantalla con imágenes y vídeos.
 
+mod cuadros;
 mod demonio;
 mod gl;
 mod hypr;
@@ -48,6 +49,16 @@ fn main() -> ExitCode {
             // SAFETY: sale sin más. Un vídeo puede estar usando la tarjeta en su hilo, y esperar a que el
             // controlador se recoja a la vez acabaría a veces en una caída, y en otro lanzamiento.
             unsafe { libc::_exit(codigo) }
+        }
+        ("--cuadros", 4) => {
+            let numero = |i: usize| resto[i].parse::<f64>().ok().filter(|n| (0.0..=16384.0).contains(n));
+            let (Some(ancho), Some(alto), Some(desde)) = (numero(1), numero(2), numero(3)) else { return ayuda() };
+            let r = cuadros::servir(resto[0].as_ref(), (ancho as u32, alto as u32), desde);
+            if let Err(e) = &r {
+                eprintln!("telon: cuadros: {e}");
+            }
+            // SAFETY: como en `--dibujar`.
+            unsafe { libc::_exit(r.is_err() as i32) }
         }
         ("demonio", 0) => vigilar(),
         ("poner", n) if n > 0 && n % 2 == 0 => {

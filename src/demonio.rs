@@ -370,6 +370,7 @@ impl App {
             ruta: ruta.to_owned(),
             ancho: medida.0,
             alto: medida.1,
+            desde: 0.0,
             buscar: gl::buscar,
             activar: Box::new(self.gl.compartido()?),
             avisar: Box::new(move || ping.ping()),
