@@ -24,7 +24,8 @@ pub enum Orden {
     Poner { fondos: Vec<(String, Pedido)>, paso: Option<Paso>, dura: f32 },
     Probar { monitor: Option<String>, paso: Option<Paso>, dura: f32 },
     Pausar(bool),
-    Pase { monitor: String, pase: Pase },
+    /// `queda`: el que se ve sigue hasta el primer cambio.
+    Pase { monitor: String, pase: Pase, queda: bool },
     PararPase(Option<String>),
     Siguiente(Option<String>),
     Ajustes,
@@ -60,7 +61,7 @@ impl Orden {
             "test" => Ok(Self::Probar { monitor: monitor(), paso, dura }),
             "pause" => Ok(Self::Pausar(true)),
             "resume" => Ok(Self::Pausar(false)),
-            "slideshow" => Ok(Self::Pase { monitor: monitor().unwrap_or_else(|| TODOS.into()), pase: pase(&v).ok_or("slideshow?")? }),
+            "slideshow" => Ok(Self::Pase { monitor: monitor().unwrap_or_else(|| TODOS.into()), pase: pase(&v).ok_or("slideshow?")?, queda: v["keep"] == true }),
             "slideshow-stop" => Ok(Self::PararPase(monitor())),
             "next" => Ok(Self::Siguiente(monitor())),
             "config" => Ok(Self::Ajustes),

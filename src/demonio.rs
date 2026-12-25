@@ -318,10 +318,19 @@ impl App {
                 }
                 self.estrenar_pedidos(&nombres, paso.map(|paso| Cambio { paso, dura }));
             }
-            Orden::Pase { monitor, pase } => {
+            Orden::Pase { monitor, mut pase, queda } => {
                 if crate::pase::listar(&pase.carpeta).is_empty() {
                     let que = t("no hay imágenes ni vídeos en", "there are no images or videos in");
                     return serde_json::json!({ "ok": false, "error": format!("{que} {}", pase.carpeta.display()) });
+                }
+                if queda {
+                    // También los de monitores que todavía no aparecieron: al entrar, esto llega antes que ellos.
+                    let suyo = |m: &String| m != TODOS && (monitor == TODOS || *m == monitor);
+                    let mut puestos: BTreeMap<String, PathBuf> = self.pedidos.iter().map(|(m, p)| (m.clone(), p.ruta.clone())).collect();
+                    for m in self.capas.iter().map(|c| c.nombre.clone()).collect::<Vec<_>>() {
+                        puestos.extend(self.le_toca(&m).map(|p| (m, p.ruta)));
+                    }
+                    pase.puestos = puestos.into_iter().filter(|(m, _)| suyo(m)).collect();
                 }
                 if monitor == TODOS {
                     self.pedidos.clear();
@@ -330,7 +339,12 @@ impl App {
                 let cambio = Paso::de_nombre(&pase.paso).map(|paso| Cambio { paso, dura: pase.dura });
                 self.pedidos.remove(&monitor);
                 self.pases.insert(monitor.clone(), pase);
-                self.estrenar_pedidos(&[monitor], cambio);
+                if queda {
+                    // Lo que se estuviera poniendo termina de ponerse.
+                    orden::recordar(&self.pedidos, &self.pases);
+                } else {
+                    self.estrenar_pedidos(&[monitor], cambio);
+                }
             }
             Orden::PararPase(monitor) => {
                 let cuales: Vec<String> = self.pases.keys().filter(|m| monitor.as_ref().is_none_or(|n| n == *m)).cloned().collect();

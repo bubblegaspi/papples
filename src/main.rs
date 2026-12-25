@@ -28,6 +28,7 @@ papples set [<monitor>] <ruta> [<monitor> <ruta>...]
       --transition none|fade|grow|outer|wipe|wave|left|random   --duration <segundos>
       --focus center|left|right|top|bottom|<x>,<y>   qué parte se queda al recortar (x, y: de 0 a 100)
 papples slideshow [<monitor>] <carpeta> [--every 30m] [--random]   cambia de fondo cada cierto tiempo
+      --keep   deja el que se ve hasta el primer cambio
 papples slideshow stop [<monitor>]                                 y se queda el que se ve
 papples next [<monitor>]      pasa al siguiente del pase
 papples test [<monitor>]      repite la transición con el fondo actual
@@ -42,6 +43,7 @@ papples set [<monitor>] <path> [<monitor> <path>...]
       --transition none|fade|grow|outer|wipe|wave|left|random   --duration <seconds>
       --focus center|left|right|top|bottom|<x>,<y>   which part to keep when cropping (x, y: 0 to 100)
 papples slideshow [<monitor>] <folder> [--every 30m] [--random]    changes the wallpaper every so often
+      --keep   leaves the current one until the first change
 papples slideshow stop [<monitor>]                                 keeping the one on screen
 papples next [<monitor>]      moves on to the next one of the slideshow
 papples test [<monitor>]      plays the transition again with the current wallpaper
@@ -71,7 +73,7 @@ fn foco(texto: &str) -> Option<[f32; 2]> {
 fn main() -> ExitCode {
     let mut sueltos = Vec::new();
     let (mut paso, mut dura, mut centro) = ("grow".to_owned(), 1.3, [0.5, 0.5]);
-    let (mut cada, mut azar) = (Duration::from_secs(1800), false);
+    let (mut cada, mut azar, mut queda) = (Duration::from_secs(1800), false, false);
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
         match x.as_str() {
@@ -92,6 +94,7 @@ fn main() -> ExitCode {
                 None => return ayuda(),
             },
             "--random" => azar = true,
+            "--keep" => queda = true,
             "--help" | "-h" | "help" if sueltos.is_empty() => {
                 println!("{}", texto_de_ayuda());
                 return ExitCode::SUCCESS;
@@ -142,7 +145,7 @@ fn main() -> ExitCode {
                 Err(e) => return falla(&format!("{carpeta}: {e}")),
             };
             avisar_de_nombres([monitor.to_owned()].iter());
-            let orden = json!({ "order": "slideshow", "monitor": monitor, "folder": ruta, "every": cada.as_secs_f64(), "random": azar,
+            let orden = json!({ "order": "slideshow", "monitor": monitor, "folder": ruta, "every": cada.as_secs_f64(), "random": azar, "keep": queda,
                 "transition": paso, "duration": dura });
             responder(orden::mandar(&orden).or_else(|_| iniciar(&orden)))
         }

@@ -34,6 +34,7 @@ papples set eDP-1 foto.jpg HDMI-A-1 video.mp4               # uno distinto en ca
 papples set otra.png --transition wipe --duration 1.5       # con otra transición, en segundos
 papples set alta.jpg --focus top                            # al recortar, se queda la parte de arriba (o `--focus 30,10`)
 papples slideshow ~/Fondos --every 30m --random             # pase de fondos; `papples next` pasa al siguiente
+papples slideshow ~/Fondos --keep                            # igual, pero deja el que se ve hasta el primer cambio
 papples slideshow stop                                      # lo termina, y se queda el que se ve
 papples test                                                # repite la transición con el fondo actual
 papples pause                                               # detiene los vídeos; `papples resume` los continúa
