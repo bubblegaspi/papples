@@ -1,5 +1,6 @@
 //! EGL sobre Wayland y el dibujo de un fondo, o del paso de uno a otro.
 
+use crate::idioma::t;
 use glow::HasContext;
 use khronos_egl as egl;
 use std::ffi::c_void;
@@ -21,6 +22,7 @@ pub struct Gl {
     contexto: egl::Context,
     pub gl: Arc<glow::Context>,
     programa: glow::Program,
+    difuso: glow::Program,
     vacio: glow::VertexArray,
 }
 
@@ -41,6 +43,44 @@ pub struct Lienzo {
     ventana: WlEglSurface,
     ancho: u32,
     alto: u32,
+    borroso: Option<Borroso>,
+}
+
+/// Dos texturas pequeñas entre las que se desenfoca.
+struct Borroso {
+    gl: Arc<glow::Context>,
+    fbos: [glow::Framebuffer; 2],
+    texturas: [glow::Texture; 2],
+    ancho: i32,
+    alto: i32,
+}
+
+impl Drop for Borroso {
+    fn drop(&mut self) {
+        // SAFETY: como en `Textura`: siempre en el hilo de OpenGL, con el contexto activo.
+        unsafe {
+            for i in 0..2 {
+                self.gl.delete_framebuffer(self.fbos[i]);
+                self.gl.delete_texture(self.texturas[i]);
+            }
+        }
+    }
+}
+
+/// Lo que se ve en un monitor en un instante.
+pub struct Cuadro {
+    pub previo: glow::Texture,
+    pub nuevo: glow::Texture,
+    /// Qué franja de cada textura se ve, a lo ancho: cuánto y desde dónde.
+    pub cortes: [(f32, f32); 2],
+    pub paso: Paso,
+    pub avance: f32,
+    /// De dónde salen `grow` y `outer`, de 0 a 1.
+    pub origen: (f32, f32),
+    /// Cuánto se nota lo que sigue, de 0 a 1.
+    pub efecto: f32,
+    pub desenfoque: f32,
+    pub sombra: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -83,15 +123,17 @@ void main() {
 const PIXELES: &str = "#version 300 es
 precision highp float;
 uniform sampler2D previo, nuevo;
-uniform float avance, aspecto;
+uniform sampler2D borrosa;
+uniform float avance, aspecto, desenfoque, sombra;
+uniform vec2 origen, corte_previo, corte_nuevo;
 uniform int paso;
 in vec2 p;
 out vec4 color;
 void main() {
-    vec2 q = (p - 0.5) * vec2(aspecto, 1.0);
-    float lejos = length(vec2(aspecto, 1.0)) * 0.5, d = 0.0, borde = 0.03;
-    if (paso == 1) d = length(q) / lejos;
-    if (paso == 2) d = 1.0 - length(q) / lejos;
+    vec2 q = (p - 0.5) * vec2(aspecto, 1.0), r = (p - origen) * vec2(aspecto, 1.0);
+    float lejos = length(max(origen, 1.0 - origen) * vec2(aspecto, 1.0)), d = 0.0, borde = 0.03;
+    if (paso == 1) d = length(r) / lejos;
+    if (paso == 2) d = 1.0 - length(r) / lejos;
     if (paso == 3 || paso == 4) {
         vec2 dir = vec2(0.7071, -0.7071), n = vec2(0.7071, 0.7071);
         float largo = (aspecto + 1.0) * 0.7071;
@@ -101,7 +143,33 @@ void main() {
     if (paso == 5) d = p.x;
     float m = paso == 0 ? avance : smoothstep(d, d + borde, avance * (1.0 + borde));
     if (avance >= 1.0) m = 1.0;
-    color = vec4(mix(texture(previo, p).rgb, texture(nuevo, p).rgb, m), 1.0);
+    vec2 u = vec2(corte_previo.y + p.x * corte_previo.x, p.y), v = vec2(corte_nuevo.y + p.x * corte_nuevo.x, p.y);
+    vec3 c = mix(texture(previo, u).rgb, texture(nuevo, v).rgb, m);
+    if (desenfoque > 0.0) {
+        // El ruido, de menos de un tono, evita que se vean escalones en los degradados.
+        float ruido = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+        c = mix(c, texture(borrosa, vec2(p.x, 1.0 - p.y)).rgb + ruido / 255.0, desenfoque);
+    }
+    color = vec4(c * (1.0 - sombra), 1.0);
+}";
+
+/// Un desenfoque gaussiano en una dirección. `salto` es la distancia entre muestras.
+const DIFUSO: &str = "#version 300 es
+precision highp float;
+uniform sampler2D origen;
+uniform vec2 salto;
+in vec2 p;
+out vec4 color;
+void main() {
+    vec2 q = vec2(p.x, 1.0 - p.y);
+    vec3 suma = vec3(0.0);
+    float total = 0.0;
+    for (int i = -10; i <= 10; i++) {
+        float peso = exp(-float(i * i) / 32.0);
+        suma += texture(origen, q + salto * float(i)).rgb * peso;
+        total += peso;
+    }
+    color = vec4(suma / total, 1.0);
 }";
 
 impl Gl {
@@ -132,19 +200,19 @@ impl Gl {
         let config = egl
             .choose_first_config(pantalla, &atributos)
             .map_err(|x| e("eglChooseConfig", x))?
-            .ok_or("no hay una configuración de EGL que sirva")?;
+            .ok_or(t("no hay una configuración de EGL que sirva", "no usable EGL configuration"))?;
         let contexto = egl
             .create_context(pantalla, config, None, &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE])
             .map_err(|x| e("eglCreateContext", x))?;
         egl.make_current(pantalla, None, None, Some(contexto)).map_err(|x| e("eglMakeCurrent sin superficie", x))?;
         // SAFETY: el contexto está activo en este hilo, que es el único que dibuja.
-        let (gl, programa, vacio) = unsafe {
+        let (gl, programa, difuso, vacio) = unsafe {
             let gl = glow::Context::from_loader_function(buscar);
-            let programa = programa(&gl)?;
+            let (programa, difuso) = (programa(&gl, PIXELES)?, programa(&gl, DIFUSO)?);
             let vacio = gl.create_vertex_array()?;
-            (gl, programa, vacio)
+            (gl, programa, difuso, vacio)
         };
-        Ok(Self { egl, pantalla, config, contexto, gl: Arc::new(gl), programa, vacio })
+        Ok(Self { egl, pantalla, config, contexto, gl: Arc::new(gl), programa, difuso, vacio })
     }
 
     /// Contexto activo sin ninguna superficie: para texturas y vídeo.
@@ -181,7 +249,7 @@ impl Gl {
         type Exportar = extern "system" fn(*mut c_void, *mut c_void, *mut i32, *mut i32, *mut i32) -> u32;
         let (preguntar, exportar) = (buscar("eglExportDMABUFImageQueryMESA"), buscar("eglExportDMABUFImageMESA"));
         if preguntar.is_null() || exportar.is_null() {
-            return Err("falta EGL_MESA_image_dma_buf_export".into());
+            return Err(format!("{} EGL_MESA_image_dma_buf_export", t("falta", "missing")));
         }
         // SAFETY: son las funciones de la extensión, con su firma; y el nombre de la textura es válido.
         let (preguntar, exportar, origen) = unsafe {
@@ -196,7 +264,7 @@ impl Gl {
         let (pantalla, puntero) = (self.pantalla.as_ptr(), imagen.as_ptr());
         let (mut formato, mut planos, mut modificador) = (0, 0, 0);
         if preguntar(pantalla, puntero, &mut formato, &mut planos, &mut modificador) == 0 || planos != 1 {
-            return Err(format!("textura que no se puede exportar ({planos} planos)"));
+            return Err(format!("{} ({planos})", t("textura que no se puede exportar", "texture that cannot be exported")));
         }
         let (mut fd, mut paso, mut inicio) = (-1, 0, 0);
         if exportar(pantalla, puntero, &mut fd, &mut paso, &mut inicio) == 0 || fd < 0 {
@@ -217,53 +285,110 @@ impl Gl {
         self.egl.make_current(self.pantalla, Some(superficie), Some(superficie), Some(self.contexto)).map_err(|e| e.to_string())?;
         // El ritmo lo marcan los avisos de cuadro de Wayland.
         let _ = self.egl.swap_interval(self.pantalla, 0);
-        Ok(Lienzo { superficie, ventana, ancho, alto })
+        Ok(Lienzo { superficie, ventana, ancho, alto, borroso: None })
     }
 
-    pub fn soltar(&self, lienzo: Lienzo) {
+    pub fn soltar(&self, mut lienzo: Lienzo) {
         self.suelto();
+        lienzo.borroso = None;
         let _ = self.egl.destroy_surface(self.pantalla, lienzo.superficie);
     }
 
-    pub fn dibujar(&self, l: &Lienzo, previo: glow::Texture, nuevo: glow::Texture, paso: Paso, avance: f32) -> Result<(), String> {
+    pub fn dibujar(&self, l: &mut Lienzo, c: &Cuadro) -> Result<(), String> {
         self.egl
             .make_current(self.pantalla, Some(l.superficie), Some(l.superficie), Some(self.contexto))
             .map_err(|e| format!("eglMakeCurrent: {e}"))?;
         let gl = &self.gl;
+        let desenfoque = if c.desenfoque > 0.0 && c.efecto > 0.0 { c.efecto } else { 0.0 };
+        if desenfoque > 0.0 && l.borroso.is_none() {
+            let (ancho, alto) = ((l.ancho / 4).max(1), (l.alto / 4).max(1));
+            // SAFETY: contexto activo.
+            l.borroso = Some(unsafe {
+                let texturas = std::array::from_fn(|_| self.nueva(ancho, alto, None));
+                let fbos = texturas.map(|t| {
+                    let f = gl.create_framebuffer().expect("glGenFramebuffers");
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(f));
+                    gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(t), 0);
+                    f
+                });
+                Borroso { gl: gl.clone(), fbos, texturas, ancho: ancho as i32, alto: alto as i32 }
+            });
+        }
         // SAFETY: contexto activo.
         unsafe {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            gl.viewport(0, 0, l.ancho as i32, l.alto as i32);
             for que in [glow::BLEND, glow::SCISSOR_TEST, glow::DEPTH_TEST, glow::CULL_FACE, glow::STENCIL_TEST] {
                 gl.disable(que);
             }
             gl.color_mask(true, true, true, true);
-            gl.use_program(Some(self.programa));
             gl.bind_vertex_array(Some(self.vacio));
-            let donde = |n: &str| gl.get_uniform_location(self.programa, n);
-            for (unidad, (nombre, textura)) in [("previo", previo), ("nuevo", nuevo)].into_iter().enumerate() {
-                gl.active_texture(glow::TEXTURE0 + unidad as u32);
-                gl.bind_texture(glow::TEXTURE_2D, Some(textura));
-                gl.uniform_1_i32(donde(nombre).as_ref(), unidad as i32);
+            let borroso = l.borroso.as_ref().filter(|_| desenfoque > 0.0);
+            if let Some(b) = borroso {
+                gl.viewport(0, 0, b.ancho, b.alto);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(b.fbos[0]));
+                self.fondo(c, l, None, 0.0, 0.0);
+                gl.use_program(Some(self.difuso));
+                gl.active_texture(glow::TEXTURE0);
+                gl.uniform_1_i32(gl.get_uniform_location(self.difuso, "origen").as_ref(), 0);
+                // Al máximo, una desviación del 3 % del alto; cuatro muestras por desviación, en dos pasadas.
+                let salto = c.desenfoque * 0.03 / 4.0 / std::f32::consts::SQRT_2;
+                let aspecto = l.ancho as f32 / l.alto as f32;
+                for (de, dir) in [(0, (salto / aspecto, 0.0)), (1, (0.0, salto)), (0, (salto / aspecto, 0.0)), (1, (0.0, salto))] {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(b.fbos[1 - de]));
+                    gl.bind_texture(glow::TEXTURE_2D, Some(b.texturas[de]));
+                    gl.uniform_2_f32(gl.get_uniform_location(self.difuso, "salto").as_ref(), dir.0, dir.1);
+                    gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                }
             }
-            gl.uniform_1_f32(donde("avance").as_ref(), avance);
-            gl.uniform_1_f32(donde("aspecto").as_ref(), l.ancho as f32 / l.alto as f32);
-            gl.uniform_1_i32(donde("paso").as_ref(), paso as i32);
-            gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(0, 0, l.ancho as i32, l.alto as i32);
+            self.fondo(c, l, borroso.map(|b| b.texturas[0]), desenfoque, c.sombra * c.efecto);
+            for unidad in (0..3).rev() {
+                gl.active_texture(glow::TEXTURE0 + unidad);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
             gl.bind_vertex_array(None);
             gl.use_program(None);
         }
         self.egl.swap_buffers(self.pantalla, l.superficie).map_err(|e| format!("eglSwapBuffers: {e}"))
     }
 
+    /// # Safety
+    /// El contexto tiene que estar activo, con el destino ya elegido.
+    unsafe fn fondo(&self, c: &Cuadro, l: &Lienzo, borrosa: Option<glow::Texture>, desenfoque: f32, sombra: f32) {
+        let gl = &self.gl;
+        unsafe {
+            gl.use_program(Some(self.programa));
+            let donde = |n: &str| gl.get_uniform_location(self.programa, n);
+            let texturas = [("previo", c.previo), ("nuevo", c.nuevo), ("borrosa", borrosa.unwrap_or(c.nuevo))];
+            for (unidad, (nombre, textura)) in texturas.into_iter().enumerate() {
+                gl.active_texture(glow::TEXTURE0 + unidad as u32);
+                gl.bind_texture(glow::TEXTURE_2D, Some(textura));
+                gl.uniform_1_i32(donde(nombre).as_ref(), unidad as i32);
+            }
+            for (nombre, valor) in
+                [("avance", c.avance), ("aspecto", l.ancho as f32 / l.alto as f32), ("desenfoque", desenfoque), ("sombra", sombra)]
+            {
+                gl.uniform_1_f32(donde(nombre).as_ref(), valor);
+            }
+            for (nombre, (a, b)) in [("origen", c.origen), ("corte_previo", c.cortes[0]), ("corte_nuevo", c.cortes[1])] {
+                gl.uniform_2_f32(donde(nombre).as_ref(), a, b);
+            }
+            gl.uniform_1_i32(donde("paso").as_ref(), c.paso as i32);
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        }
+    }
+
     pub fn textura(&self, pixeles: &[u8], ancho: u32, alto: u32) -> Textura {
         assert_eq!(pixeles.len(), ancho as usize * alto as usize * 4);
-        let gl = &self.gl;
         // SAFETY: contexto activo y medidas comprobadas.
-        let id = unsafe {
+        Textura { gl: self.gl.clone(), id: unsafe { self.nueva(ancho, alto, Some(pixeles)) }, medida: (ancho, alto) }
+    }
+
+    /// # Safety
+    /// El contexto tiene que estar activo, y `pixeles` medir lo que se dice.
+    unsafe fn nueva(&self, ancho: u32, alto: u32, pixeles: Option<&[u8]>) -> glow::Texture {
+        let gl = &self.gl;
+        unsafe {
             let t = gl.create_texture().expect("glGenTextures");
             gl.bind_texture(glow::TEXTURE_2D, Some(t));
             for (que, valor) in [
@@ -275,18 +400,18 @@ impl Gl {
                 gl.tex_parameter_i32(glow::TEXTURE_2D, que, valor as i32);
             }
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-            let datos = glow::PixelUnpackData::Slice(Some(pixeles));
+            let datos = glow::PixelUnpackData::Slice(pixeles);
             gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, ancho as i32, alto as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, datos);
             gl.bind_texture(glow::TEXTURE_2D, None);
             t
-        };
-        Textura { gl: self.gl.clone(), id }
+        }
     }
 }
 
 pub struct Textura {
     gl: Arc<glow::Context>,
     pub id: glow::Texture,
+    pub medida: (u32, u32),
 }
 
 impl Drop for Textura {
@@ -299,16 +424,17 @@ impl Drop for Textura {
 impl Lienzo {
     pub fn medir(&mut self, ancho: u32, alto: u32) {
         (self.ancho, self.alto) = (ancho, alto);
+        self.borroso = None;
         self.ventana.resize(ancho as i32, alto as i32, 0, 0);
     }
 }
 
 /// # Safety
 /// El contexto tiene que estar activo.
-unsafe fn programa(gl: &glow::Context) -> Result<glow::Program, String> {
+unsafe fn programa(gl: &glow::Context, pixeles: &str) -> Result<glow::Program, String> {
     unsafe {
         let programa = gl.create_program()?;
-        for (tipo, codigo) in [(glow::VERTEX_SHADER, VERTICES), (glow::FRAGMENT_SHADER, PIXELES)] {
+        for (tipo, codigo) in [(glow::VERTEX_SHADER, VERTICES), (glow::FRAGMENT_SHADER, pixeles)] {
             let s = gl.create_shader(tipo)?;
             gl.shader_source(s, codigo);
             gl.compile_shader(s);

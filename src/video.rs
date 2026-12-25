@@ -79,6 +79,8 @@ pub struct Encargo {
     pub ruta: PathBuf,
     pub ancho: u32,
     pub alto: u32,
+    /// Qué parte se queda si no cabe entero, de 0 a 1; el centro es 0.5.
+    pub foco: (f32, f32),
     /// Segundo en el que empieza la primera vuelta; las demás son enteras.
     pub desde: f64,
     pub buscar: Buscar,
@@ -208,7 +210,7 @@ unsafe fn esperar(gl: &glow::Context, valla: Option<Valla>) {
 
 /// El hilo de un vídeo.
 fn proyectar(encargo: Encargo, comun: &Mutex<Comun>, avisos: Sender<Mensaje>, recibir: &Receiver<Mensaje>) {
-    let Encargo { ruta, ancho, alto, desde, buscar, activar, avisar, mut primero } = encargo;
+    let Encargo { ruta, ancho, alto, foco, desde, buscar, activar, avisar, mut primero } = encargo;
     let fallar = |e: String| {
         abrir(comun).fallo = Some(e);
         avisar();
@@ -217,7 +219,7 @@ fn proyectar(encargo: Encargo, comun: &Mutex<Comun>, avisos: Sender<Mensaje>, re
         let _ = avisos.send(Mensaje::Mirar);
     });
     // SAFETY: `activar` deja un contexto activo en este hilo, del que no sale.
-    let motor = activar().and_then(|()| Motor::nuevo(unsafe { glow::Context::from_loader_function(buscar) }, buscar, &ruta, (ancho, alto), desde, mirar));
+    let motor = activar().and_then(|()| Motor::nuevo(unsafe { glow::Context::from_loader_function(buscar) }, buscar, &ruta, (ancho, alto), foco, desde, mirar));
     let mut motor = match motor {
         Ok(m) => m,
         Err(e) => return fallar(e),
@@ -310,7 +312,7 @@ fn error(que: &str, codigo: c_int) -> String {
 }
 
 impl Motor {
-    fn nuevo(gl: glow::Context, buscar_gl: Buscar, ruta: &Path, (ancho, alto): (u32, u32), desde: f64, avisar: Avisar) -> Result<Self, String> {
+    fn nuevo(gl: glow::Context, buscar_gl: Buscar, ruta: &Path, (ancho, alto): (u32, u32), foco: (f32, f32), desde: f64, avisar: Avisar) -> Result<Self, String> {
         use std::os::unix::ffi::OsStrExt;
         let ruta = CString::new(ruta.as_os_str().as_bytes()).map_err(|_| "ruta con un carácter nulo")?;
         // mpv exige que los decimales lleven punto.
@@ -347,6 +349,10 @@ impl Motor {
             }
             let comienzo = CString::new(format!("{desde:.3}")).unwrap_or_default();
             mpv_set_option_string(mpv, c"start".as_ptr(), comienzo.as_ptr());
+            for (nombre, f) in [(c"video-align-x", foco.0), (c"video-align-y", foco.1)] {
+                let valor = CString::new(format!("{:.3}", f.clamp(0.0, 1.0) * 2.0 - 1.0)).unwrap_or_default();
+                mpv_set_option_string(mpv, nombre.as_ptr(), valor.as_ptr());
+            }
             let r = mpv_initialize(mpv);
             if r < 0 {
                 mpv_terminate_destroy(mpv);

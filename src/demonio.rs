@@ -3,10 +3,13 @@
 //! Un fondo nuevo se prepara mientras se sigue viendo el anterior, y los de una misma orden empiezan
 //! a la vez. De un vídeo se muestra enseguida su primer cuadro guardado, y mpv sigue desde ahí.
 
-use crate::gl::{self, Gl, Lienzo, Paso, Textura};
+use crate::ajustes::Ajustes;
+use crate::gl::{self, Cuadro, Gl, Lienzo, Paso, Textura};
 use crate::hypr;
+use crate::idioma::t;
 use crate::imagen;
-use crate::orden::{self, Orden};
+use crate::orden::{self, Orden, Pedido, TODOS};
+use crate::pase::Pase;
 use calloop::channel::{self, Sender};
 use calloop::generic::Generic;
 use calloop::ping::{self, Ping};
@@ -26,7 +29,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 use papples::video::{Encargo, Video};
@@ -41,7 +44,7 @@ const REVISION: Duration = Duration::from_millis(500);
 
 /// Un vídeo abierto; los monitores con el mismo archivo y la misma medida lo comparten.
 struct Pelicula {
-    ruta: PathBuf,
+    pedido: Pedido,
     medida: (u32, u32),
     video: RefCell<Video>,
     primero: RefCell<Option<Textura>>,
@@ -61,6 +64,13 @@ impl Fuente {
         }
     }
 
+    fn medida(&self) -> (u32, u32) {
+        match self {
+            Self::Imagen(t) => t.medida,
+            Self::Video(p) => p.medida,
+        }
+    }
+
     fn es(&self, p: &Rc<Pelicula>) -> bool {
         matches!(self, Self::Video(q) if Rc::ptr_eq(p, q))
     }
@@ -72,17 +82,56 @@ struct Cambio {
     dura: f32,
 }
 
+/// Un número que va hasta otro sin saltos, aunque el destino cambie a medio camino.
+#[derive(Clone, Copy)]
+struct Suave {
+    desde: f32,
+    hasta: f32,
+    inicio: Instant,
+    dura: f32,
+}
+
+impl Suave {
+    fn en(x: f32, dura: f32) -> Self {
+        Self { desde: x, hasta: x, inicio: Instant::now(), dura }
+    }
+
+    fn valor(&self) -> f32 {
+        let x = self.inicio.elapsed().as_secs_f32() / self.dura;
+        if x >= 1.0 { self.hasta } else { self.desde + (self.hasta - self.desde) * curva(x) }
+    }
+
+    /// Devuelve si hay algo que mover.
+    fn ir(&mut self, x: f32) -> bool {
+        if x == self.hasta {
+            return false;
+        }
+        (self.desde, self.hasta, self.inicio) = (self.valor(), x, Instant::now());
+        true
+    }
+
+    fn quieto(&self) -> bool {
+        self.desde == self.hasta || self.inicio.elapsed().as_secs_f32() >= self.dura
+    }
+}
+
 struct Capa {
     salida: wl_output::WlOutput,
     nombre: String,
     capa: LayerSurface,
     vista: Option<wp_viewport::WpViewport>,
+    logica: (u32, u32),
     medida: (u32, u32),
     lienzo: Option<Lienzo>,
     ruta: Option<PathBuf>,
     actual: Option<Fuente>,
     previa: Option<Fuente>,
     cambio: Option<(Cambio, Instant)>,
+    /// De dónde sale la transición.
+    origen: (f32, f32),
+    /// El sitio del escritorio que se ve, de 0 a 1, y cuánto se notan el desenfoque y la sombra.
+    sitio: Suave,
+    efecto: Suave,
     despues: Option<(Fuente, Cambio)>,
     esperando: Option<Instant>,
     sucia: bool,
@@ -99,7 +148,7 @@ struct Lote {
 enum Llegada {
     Imagen { lote: u64, monitor: String, medida: (u32, u32), imagen: Result<RgbaImage, String> },
     /// El primer cuadro de un vídeo que ya se vio antes.
-    Cuadro { ruta: PathBuf, medida: (u32, u32), imagen: RgbaImage },
+    Cuadro { pedido: Pedido, medida: (u32, u32), imagen: RgbaImage },
 }
 
 struct App {
@@ -115,7 +164,9 @@ struct App {
     lotes: Vec<Lote>,
     numero: u64,
     /// Lo que se pidió para cada monitor, también para los que ahora no están.
-    pedidos: BTreeMap<String, PathBuf>,
+    pedidos: BTreeMap<String, Pedido>,
+    pases: BTreeMap<String, Pase>,
+    ajustes: Ajustes,
     negro: Rc<Textura>,
     pausa: bool,
     bloqueada: bool,
@@ -134,7 +185,7 @@ pub fn correr() -> i32 {
         libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
     }
     let Ok(conexion) = Connection::connect_to_env() else {
-        eprintln!("papples: no hay una sesión de Wayland");
+        eprintln!("papples: {}", t("no hay una sesión de Wayland", "there is no Wayland session"));
         return crate::NO_INSISTIR;
     };
     let escucha = match orden::escuchar() {
@@ -162,11 +213,12 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
     let (ping, fuente_ping) = ping::make_ping().map_err(|e| e.to_string())?;
     let gl = Gl::nuevo(&conexion)?;
     let negro = Rc::new(gl.textura(&[0, 0, 0, 255], 1, 1));
+    let (pedidos, pases) = orden::recordados();
     let mut app = App {
         registro: RegistryState::new(&globales),
         salidas: OutputState::new(&globales, &qh),
         compositor: CompositorState::bind(&globales, &qh).map_err(|e| e.to_string())?,
-        shell: LayerShell::bind(&globales, &qh).map_err(|_| "este compositor no tiene wlr-layer-shell")?,
+        shell: LayerShell::bind(&globales, &qh).map_err(|_| t("este compositor no tiene wlr-layer-shell", "this compositor does not support wlr-layer-shell"))?,
         viewporter: SimpleGlobal::bind(&globales, &qh).map_err(|e| e.to_string())?,
         qh,
         gl,
@@ -174,17 +226,19 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
         peliculas: Vec::new(),
         lotes: Vec::new(),
         numero: 0,
-        pedidos: orden::recordados(),
+        pedidos,
+        pases,
+        ajustes: Ajustes::leer(),
         negro,
         pausa: false,
         bloqueada: false,
-        tapados: hypr::tapados(),
+        tapados: Vec::new(),
         llegadas,
         ping,
         fin: None,
     };
     WaylandSource::new(conexion, cola).insert(bucle.clone()).map_err(|e| e.to_string())?;
-    let error = |e: &dyn std::fmt::Display| format!("bucle de eventos: {e}");
+    let error = |e: &dyn std::fmt::Display| format!("{}: {e}", t("bucle de eventos", "event loop"));
     bucle
         .insert_source(recibir, |e, _, app: &mut App| {
             if let channel::Event::Msg(l) = e {
@@ -206,6 +260,7 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
             // Solo se pregunta si hay algún vídeo.
             app.bloqueada = app.peliculas.iter().any(|p| p.strong_count() > 0) && hypr::bloqueada();
             app.revisar_pausas();
+            app.revisar_pases();
             TimeoutAction::ToDuration(REVISION)
         })
         .map_err(|e| error(&e))?;
@@ -213,10 +268,7 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
         bucle
             .insert_source(Generic::new(s, Interest::READ, Mode::Level), |_, s, app: &mut App| {
                 match hypr::leer_sucesos(s) {
-                    Some(true) => {
-                        app.tapados = hypr::tapados();
-                        app.revisar_pausas();
-                    }
+                    Some(true) => app.mirar_escritorios(),
                     Some(false) => {}
                     None => return Ok(PostAction::Remove),
                 }
@@ -226,7 +278,7 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
     }
     while app.fin.is_none() {
         if let Err(e) = eventos.dispatch(None, &mut app) {
-            eprintln!("papples: se perdió la conexión con el compositor: {e}");
+            eprintln!("papples: {}: {e}", t("se perdió la conexión con el compositor", "lost the connection to the compositor"));
             return Ok(crate::NO_INSISTIR);
         }
     }
@@ -255,19 +307,71 @@ impl App {
     fn obedecer(&mut self, orden: Orden) -> serde_json::Value {
         match orden {
             Orden::Poner { fondos, paso, dura } => {
-                for (m, r) in &fondos {
-                    self.pedidos.insert(m.clone(), r.clone());
+                let nombres: Vec<String> = fondos.iter().map(|(m, _)| m.clone()).collect();
+                if nombres.iter().any(|m| m == TODOS) {
+                    self.pedidos.clear();
+                    self.pases.clear();
                 }
-                orden::recordar(&self.pedidos);
-                self.poner(fondos, paso.map(|paso| Cambio { paso, dura }));
+                for (m, p) in fondos {
+                    self.pases.remove(&m);
+                    self.pedidos.insert(m, p);
+                }
+                self.estrenar_pedidos(&nombres, paso.map(|paso| Cambio { paso, dura }));
+            }
+            Orden::Pase { monitor, pase } => {
+                if crate::pase::listar(&pase.carpeta).is_empty() {
+                    let que = t("no hay imágenes ni vídeos en", "there are no images or videos in");
+                    return serde_json::json!({ "ok": false, "error": format!("{que} {}", pase.carpeta.display()) });
+                }
+                if monitor == TODOS {
+                    self.pedidos.clear();
+                    self.pases.clear();
+                }
+                let cambio = Paso::de_nombre(&pase.paso).map(|paso| Cambio { paso, dura: pase.dura });
+                self.pedidos.remove(&monitor);
+                self.pases.insert(monitor.clone(), pase);
+                self.estrenar_pedidos(&[monitor], cambio);
+            }
+            Orden::PararPase(monitor) => {
+                let cuales: Vec<String> = self.pases.keys().filter(|m| monitor.as_ref().is_none_or(|n| n == *m)).cloned().collect();
+                for p in cuales.iter().filter_map(|m| self.pases.remove(m)) {
+                    // Se queda el que se ve.
+                    for (m, ruta) in p.puestos {
+                        self.pedidos.entry(m).or_insert(Pedido { ruta, foco: (0.5, 0.5) });
+                    }
+                }
+                orden::recordar(&self.pedidos, &self.pases);
+            }
+            Orden::Siguiente(monitor) => {
+                let cuales: Vec<String> = match &monitor {
+                    // El suyo, o el de todos.
+                    Some(m) => [m.as_str(), TODOS].iter().find(|m| self.pases.contains_key(**m)).map(|m| m.to_string()).into_iter().collect(),
+                    None => self.pases.keys().cloned().collect(),
+                };
+                if cuales.is_empty() {
+                    return serde_json::json!({ "ok": false, "error": t("no hay ningún pase de fondos", "there is no slideshow") });
+                }
+                for m in cuales {
+                    self.avanzar(&m, monitor.as_deref().filter(|x| *x != TODOS));
+                }
+            }
+            Orden::Ajustes => {
+                let antes = std::mem::replace(&mut self.ajustes, Ajustes::leer());
+                self.mirar_escritorios();
+                if antes.deslizar != self.ajustes.deslizar {
+                    self.estrenar_pedidos(&[TODOS.into()], None);
+                }
+                self.redibujar();
             }
             Orden::Probar { monitor, paso, dura } => {
+                let cursor = self.cursor();
                 for c in self.capas.iter_mut().filter(|c| monitor.as_ref().is_none_or(|m| *m == c.nombre)) {
                     // Si ya se estaba probando, lo que toca enseñar es lo que venía después del negro.
                     let fondo = c.despues.take().map(|(f, _)| f).or(c.actual.clone());
                     if let Some(fondo) = fondo {
                         c.mostrar(Fuente::Imagen(self.negro.clone()), Some(Cambio { paso: Paso::Fundido, dura: 0.35 }));
                         // Sin transición, un cambio que no dura nada.
+                        c.origen = origen(&self.salidas, &c.salida, cursor);
                         c.despues = Some((fondo, paso.map_or(Cambio { paso: Paso::Fundido, dura: 0.0 }, |paso| Cambio { paso, dura })));
                     }
                 }
@@ -288,27 +392,86 @@ impl App {
             .capas
             .iter()
             .map(|c| {
-                let mut v = serde_json::json!({ "ruta": c.ruta, "medida": [c.medida.0, c.medida.1], "cambiando": c.cambio.is_some() });
+                let mut v = serde_json::json!({ "path": c.ruta, "size": [c.medida.0, c.medida.1], "changing": c.cambio.is_some() });
                 if let Some(Fuente::Video(p)) = &c.actual {
                     let video = p.video.borrow();
                     let d = video.datos();
                     v["video"] = serde_json::json!({
-                        "segundo": d.segundo,
-                        "pausado": d.pausado,
-                        "decodifica": d.decodifica,
-                        "perdidos": d.perdidos,
+                        "second": d.segundo,
+                        "paused": d.pausado,
+                        "decoder": d.decodifica,
+                        "dropped": d.perdidos,
                         "error": video.fallo(),
                     });
                 }
                 (c.nombre.clone(), v)
             })
             .collect();
-        serde_json::json!({ "ok": true, "monitores": capas, "pausa": self.pausa })
+        let pases: serde_json::Map<_, _> = (self.pases.iter())
+            .map(|(m, p)| {
+                let falta = p.proximo.saturating_duration_since(Instant::now()).as_secs();
+                (m.clone(), serde_json::json!({ "folder": p.carpeta, "every": p.cada.as_secs(), "random": p.azar, "next": falta }))
+            })
+            .collect();
+        serde_json::json!({ "ok": true, "monitors": capas, "slideshows": pases, "paused": self.pausa })
     }
 
     // ---- preparar fondos
 
-    fn poner(&mut self, fondos: Vec<(String, PathBuf)>, cambio: Option<Cambio>) {
+    /// Lo que tiene que verse en un monitor: lo suyo, lo de todos o, antes que nada, lo de cualquier otro.
+    fn le_toca(&mut self, monitor: &str) -> Option<Pedido> {
+        let del_pase = |p: &mut Pase| {
+            let ruta = p.puestos.get(monitor).filter(|r| r.is_file()).cloned().or_else(|| p.siguiente(monitor))?;
+            Some(Pedido { ruta, foco: (0.5, 0.5) })
+        };
+        for m in [monitor, TODOS] {
+            if let Some(p) = self.pases.get_mut(m) {
+                return del_pase(p);
+            }
+            if let Some(p) = self.pedidos.get(m) {
+                return Some(p.clone());
+            }
+        }
+        self.pedidos.values().next().cloned().or_else(|| self.pases.values_mut().next().and_then(del_pase))
+    }
+
+    /// Recuerda lo pedido y lo pone donde cambie: en los monitores nombrados y en los que aún no tengan nada.
+    fn estrenar_pedidos(&mut self, nombres: &[String], cambio: Option<Cambio>) {
+        orden::recordar(&self.pedidos, &self.pases);
+        let todos = nombres.iter().any(|m| m == TODOS);
+        let cuales: Vec<String> = (self.capas.iter())
+            .filter(|c| c.medida.0 > 0 && (todos || nombres.contains(&c.nombre) || c.ruta.is_none()))
+            .map(|c| c.nombre.clone())
+            .collect();
+        let fondos = cuales.into_iter().filter_map(|m| self.le_toca(&m).map(|p| (m, p))).collect();
+        self.poner(fondos, cambio);
+    }
+
+    /// Pasa al siguiente en los monitores de ese pase, o en uno solo.
+    fn avanzar(&mut self, cual: &str, solo: Option<&str>) {
+        let suyos: Vec<String> = (self.capas.iter())
+            .map(|c| &c.nombre)
+            .filter(|n| if cual == TODOS { !self.pases.contains_key(*n) && !self.pedidos.contains_key(*n) } else { *n == cual })
+            .filter(|n| solo.is_none_or(|m| m == *n))
+            // A pantalla completa nadie lo vería, y preparar una imagen le quitaría fuerza a un juego.
+            .filter(|n| solo.is_some() || !self.tapados.contains(n))
+            .cloned()
+            .collect();
+        let Some(p) = self.pases.get_mut(cual) else { return };
+        p.proximo = Instant::now() + p.cada;
+        let cambio = Paso::de_nombre(&p.paso).map(|paso| Cambio { paso, dura: p.dura });
+        let fondos = suyos.into_iter().filter_map(|m| p.siguiente(&m).map(|ruta| (m, Pedido { ruta, foco: (0.5, 0.5) }))).collect();
+        self.poner(fondos, cambio);
+    }
+
+    fn revisar_pases(&mut self) {
+        let ahora = Instant::now();
+        for m in self.pases.iter().filter(|(_, p)| p.proximo <= ahora).map(|(m, _)| m.clone()).collect::<Vec<_>>() {
+            self.avanzar(&m, None);
+        }
+    }
+
+    fn poner(&mut self, fondos: Vec<(String, Pedido)>, cambio: Option<Cambio>) {
         // Lo que estuviera a medias para estos monitores ya no hace falta.
         for l in &mut self.lotes {
             l.faltan.retain(|(m, _)| !fondos.iter().any(|(n, _)| n == m));
@@ -316,12 +479,14 @@ impl App {
         }
         self.numero += 1;
         let mut lote = Lote { numero: self.numero, cambio, faltan: Vec::new(), listas: Vec::new() };
-        for (monitor, ruta) in fondos {
-            // Un monitor que no está o aún no tiene medida toma su fondo al aparecer, de `pedidos`.
+        for (monitor, pedido) in fondos {
+            // Un monitor que no está o aún no tiene medida toma su fondo al aparecer, con `le_toca`.
             let Some(c) = self.capas.iter().find(|c| c.nombre == monitor && c.medida.0 > 0) else { continue };
-            let medida = c.medida;
+            // Para deslizarse hace falta que sobre fondo a los lados.
+            let medida = (c.medida.0 + c.medida.0 * self.ajustes.deslizar / 100, c.medida.1);
+            let ruta = pedido.ruta.clone();
             if imagen::es_video(&ruta) {
-                match self.pelicula(&ruta, medida) {
+                match self.pelicula(&pedido, medida) {
                     Ok(p) => {
                         let fuente = Fuente::Video(p);
                         if fuente.textura().is_some() {
@@ -337,7 +502,7 @@ impl App {
                 let (enviar, numero) = (self.llegadas.clone(), self.numero);
                 lote.faltan.push((monitor.clone(), ruta.clone()));
                 std::thread::spawn(move || {
-                    let imagen = imagen::abrir(&ruta, medida.0, medida.1);
+                    let imagen = imagen::abrir(&ruta, medida.0, medida.1, pedido.foco);
                     let _ = enviar.send(Llegada::Imagen { lote: numero, monitor, medida, imagen });
                 });
             }
@@ -346,42 +511,44 @@ impl App {
         self.estrenar();
     }
 
-    fn pelicula(&mut self, ruta: &Path, medida: (u32, u32)) -> Result<Rc<Pelicula>, String> {
+    fn pelicula(&mut self, pedido: &Pedido, medida: (u32, u32)) -> Result<Rc<Pelicula>, String> {
+        let ruta = pedido.ruta.as_path();
         self.peliculas.retain(|p| p.strong_count() > 0);
-        if let Some(p) = self.peliculas.iter().filter_map(Weak::upgrade).find(|p| p.ruta == ruta && p.medida == medida) {
+        if let Some(p) = self.peliculas.iter().filter_map(Weak::upgrade).find(|p| p.pedido == *pedido && p.medida == medida) {
             return Ok(p);
         }
         if !ruta.is_file() {
-            return Err("no existe".into());
+            return Err(t("no existe", "no such file").into());
         }
         // El primer cuadro guardado llega en unos 25 ms; mpv, en unos 250.
-        let guardado = imagen::archivo(ruta, medida.0, medida.1).filter(|a| a.is_file());
+        let guardado = imagen::archivo(ruta, medida.0, medida.1, pedido.foco).filter(|a| a.is_file());
         if let Some(archivo) = guardado.clone() {
-            let (enviar, ruta) = (self.llegadas.clone(), ruta.to_owned());
+            let (enviar, pedido) = (self.llegadas.clone(), pedido.clone());
             std::thread::spawn(move || {
                 if let Some(imagen) = imagen::primer_cuadro(&archivo, medida.0, medida.1) {
-                    let _ = enviar.send(Llegada::Cuadro { ruta, medida, imagen });
+                    let _ = enviar.send(Llegada::Cuadro { pedido, medida, imagen });
                 }
             });
         }
         let ping = self.ping.clone();
-        let suya = ruta.to_owned();
+        let (suya, foco) = (ruta.to_owned(), pedido.foco);
         let encargo = Encargo {
             ruta: ruta.to_owned(),
             ancho: medida.0,
             alto: medida.1,
+            foco,
             desde: 0.0,
             buscar: gl::buscar,
             activar: Box::new(self.gl.compartido()?),
             avisar: Box::new(move || ping.ping()),
             primero: guardado.is_none().then(|| -> Box<dyn FnOnce(Vec<u8>) + Send> {
                 Box::new(move |pixeles| {
-                    std::thread::spawn(move || imagen::guardar_cuadro(&suya, medida.0, medida.1, pixeles));
+                    std::thread::spawn(move || imagen::guardar_cuadro(&suya, medida, foco, pixeles));
                 })
             }),
         };
         let video = RefCell::new(Video::nuevo(self.gl.gl.clone(), encargo));
-        let p = Rc::new(Pelicula { ruta: ruta.to_owned(), medida, video, primero: RefCell::new(None) });
+        let p = Rc::new(Pelicula { pedido: pedido.clone(), medida, video, primero: RefCell::new(None) });
         self.peliculas.push(Rc::downgrade(&p));
         Ok(p)
     }
@@ -389,8 +556,8 @@ impl App {
     fn llega(&mut self, l: Llegada) {
         let (lote, monitor, medida, imagen) = match l {
             Llegada::Imagen { lote, monitor, medida, imagen } => (lote, monitor, medida, imagen),
-            Llegada::Cuadro { ruta, medida, imagen } => {
-                let Some(p) = self.peliculas.iter().filter_map(Weak::upgrade).find(|p| p.ruta == ruta && p.medida == medida) else { return };
+            Llegada::Cuadro { pedido, medida, imagen } => {
+                let Some(p) = self.peliculas.iter().filter_map(Weak::upgrade).find(|p| p.pedido == pedido && p.medida == medida) else { return };
                 if p.video.borrow().textura().is_none() {
                     self.gl.suelto();
                     *p.primero.borrow_mut() = Some(self.gl.textura(&imagen, medida.0, medida.1));
@@ -416,12 +583,14 @@ impl App {
 
     /// Pone los lotes que ya están completos, todos sus monitores a la vez.
     fn estrenar(&mut self) {
+        let cursor = if self.lotes.iter().any(|l| l.faltan.is_empty() && l.cambio.is_some()) { self.cursor() } else { None };
         while let Some(i) = self.lotes.iter().position(|l| l.faltan.is_empty()) {
             let lote = self.lotes.remove(i);
             for (monitor, ruta, fuente) in lote.listas {
                 if let Some(c) = self.capas.iter_mut().find(|c| c.nombre == monitor) {
                     c.ruta = Some(ruta);
                     c.despues = None;
+                    c.origen = origen(&self.salidas, &c.salida, cursor);
                     c.mostrar(fuente, lote.cambio);
                 }
             }
@@ -467,7 +636,7 @@ impl App {
                 && !suyos.is_empty()
             {
                 // Se queda el fondo que había.
-                eprintln!("papples: {}: {e}", p.ruta.display());
+                eprintln!("papples: {}: {e}", p.pedido.ruta.display());
                 l.listas.retain(|(m, _, _)| !suyos.contains(m));
             }
         }
@@ -484,6 +653,26 @@ impl App {
         }
     }
 
+    /// Pone al día lo que depende de las ventanas y del escritorio que se ve.
+    fn mirar_escritorios(&mut self) {
+        let vistas = hypr::mirar();
+        self.tapados = vistas.iter().filter(|(_, v)| v.tapado).map(|(m, _)| m.clone()).collect();
+        let efectos = self.ajustes.desenfoque > 0 || self.ajustes.sombra > 0;
+        for i in 0..self.capas.len() {
+            let c = &mut self.capas[i];
+            let Some(v) = vistas.get(&c.nombre) else { continue };
+            // Los dos, sin cortar en el primero.
+            if c.sitio.ir(v.sitio) | c.efecto.ir((efectos && v.ventanas) as u8 as f32) {
+                self.dibujar(i);
+            }
+        }
+        self.revisar_pausas();
+    }
+
+    fn cursor(&self) -> Option<(f32, f32)> {
+        self.ajustes.desde_cursor.then(hypr::cursor)?
+    }
+
     // ---- dibujo
 
     fn redibujar(&mut self) {
@@ -498,8 +687,8 @@ impl App {
             c.sucia = true;
             return;
         }
-        let (Some(lienzo), Some(nuevo)) = (&c.lienzo, c.actual.as_ref().and_then(Fuente::textura)) else { return };
-        c.sucia = false;
+        let (Some(lienzo), Some(nuevo)) = (&mut c.lienzo, c.actual.as_ref().and_then(Fuente::textura)) else { return };
+        c.sucia = !c.sitio.quieto() || !c.efecto.quieto();
         let (mut paso, mut avance) = (Paso::Fundido, 1.0);
         if let Some((cambio, inicio)) = c.cambio {
             let t = inicio.elapsed().as_secs_f32() / cambio.dura.max(0.01);
@@ -518,7 +707,20 @@ impl App {
         let previo = c.previa.as_ref().and_then(Fuente::textura).unwrap_or(self.negro.id);
         let s = c.capa.wl_surface();
         s.frame(&self.qh, FrameCallbackData(s.clone()));
-        match self.gl.dibujar(lienzo, previo, nuevo, paso, avance) {
+        let sitio = c.sitio.valor();
+        let corte = |f: &Option<Fuente>| f.as_ref().map_or((1.0, 0.0), |f| corte(c.medida, f.medida(), sitio));
+        let cuadro = Cuadro {
+            previo,
+            nuevo,
+            cortes: [corte(&c.previa), corte(&c.actual)],
+            paso,
+            avance,
+            origen: c.origen,
+            efecto: c.efecto.valor(),
+            desenfoque: self.ajustes.desenfoque as f32 / 100.0,
+            sombra: self.ajustes.sombra as f32 / 100.0,
+        };
+        match self.gl.dibujar(lienzo, &cuadro) {
             Ok(()) => c.esperando = Some(Instant::now()),
             Err(e) => eprintln!("papples: {e}"),
         }
@@ -550,6 +752,22 @@ fn curva(x: f32) -> f32 {
     b((menor + mayor) / 2.0, 1.0, 1.0)
 }
 
+/// La franja de una textura que se ve, a lo ancho: cuánto y desde dónde. Solo sobra algo si es más ancha que el monitor.
+fn corte(monitor: (u32, u32), textura: (u32, u32), sitio: f32) -> (f32, f32) {
+    let cabe = (monitor.0 as f32 * textura.1 as f32 / (monitor.1 as f32 * textura.0 as f32)).min(1.0);
+    if textura.0 <= 1 { (1.0, 0.0) } else { (cabe, (1.0 - cabe) * sitio) }
+}
+
+/// Dónde cae el cursor en un monitor, de 0 a 1. En los demás, el borde que le quede más cerca.
+fn origen(salidas: &OutputState, salida: &wl_output::WlOutput, cursor: Option<(f32, f32)>) -> (f32, f32) {
+    let sitio = || {
+        let ((cx, cy), info) = (cursor?, salidas.info(salida)?);
+        let ((x, y), (w, h)) = (info.logical_position?, info.logical_size.filter(|m| m.0 > 0 && m.1 > 0)?);
+        Some((((cx - x as f32) / w as f32).clamp(0.0, 1.0), ((cy - y as f32) / h as f32).clamp(0.0, 1.0)))
+    };
+    sitio().unwrap_or((0.5, 0.5))
+}
+
 /// Los píxeles de verdad del monitor, también con escala fraccionaria o girado.
 fn medida_real(info: Option<OutputInfo>, logica: (u32, u32)) -> (u32, u32) {
     let Some(info) = info else { return logica };
@@ -575,9 +793,16 @@ impl LayerShellHandler for App {
 
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, capa: &LayerSurface, c: LayerSurfaceConfigure, _: u32) {
         let Some(i) = self.indice(capa.wl_surface()) else { return };
+        self.medir(i, (c.new_size.0.max(1), c.new_size.1.max(1)));
+    }
+}
+
+impl App {
+    /// Ajusta un monitor a su tamaño. Pasa al aparecer y cada vez que cambian su resolución, su escala o su giro.
+    fn medir(&mut self, i: usize, logica: (u32, u32)) {
         let info = self.salidas.info(&self.capas[i].salida);
-        let logica = (c.new_size.0.max(1), c.new_size.1.max(1));
         let capa = &mut self.capas[i];
+        capa.logica = logica;
         let medida = if capa.vista.is_some() { medida_real(info, logica) } else { logica };
         if let Some(v) = &capa.vista {
             v.set_destination(logica.0 as i32, logica.1 as i32);
@@ -597,13 +822,12 @@ impl LayerShellHandler for App {
         capa.esperando = None;
         self.dibujar(i); // estirado, mientras llega el de la medida nueva
         let nombre = self.capas[i].nombre.clone();
-        if let Some(ruta) = self.pedidos.get(&nombre).cloned() {
-            self.poner(vec![(nombre, ruta)], None);
+        if let Some(p) = self.le_toca(&nombre) {
+            self.poner(vec![(nombre, p)], None);
         }
+        self.mirar_escritorios();
     }
-}
 
-impl App {
     fn quitar(&mut self, i: usize) {
         let mut c = self.capas.remove(i);
         if let Some(l) = c.lienzo.take() {
@@ -658,19 +882,28 @@ impl OutputHandler for App {
             salida,
             capa,
             vista,
+            logica: (0, 0),
             medida: (0, 0),
             lienzo: None,
             ruta: None,
             actual: None,
             previa: None,
             cambio: None,
+            origen: (0.5, 0.5),
+            sitio: Suave::en(0.5, 0.6),
+            efecto: Suave::en(0.0, 0.35),
             despues: None,
             esperando: None,
             sucia: false,
         });
     }
 
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, salida: wl_output::WlOutput) {
+        // Otra resolución con la misma medida lógica no trae ningún otro aviso.
+        if let Some(i) = self.capas.iter().position(|c| c.salida == salida && c.logica.0 > 0) {
+            self.medir(i, self.capas[i].logica);
+        }
+    }
 
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, salida: wl_output::WlOutput) {
         if let Some(i) = self.capas.iter().position(|c| c.salida == salida) {
@@ -699,6 +932,16 @@ smithay_client_toolkit::delegate_dispatch2!(App);
 
 #[cfg(test)]
 mod pruebas {
+    #[test]
+    fn solo_se_desliza_lo_que_sobra() {
+        use super::corte;
+        assert_eq!(corte((1920, 1080), (1920, 1080), 1.0), (1.0, 0.0));
+        assert_eq!(corte((1920, 1080), (1, 1), 1.0), (1.0, 0.0));
+        let (cabe, desde) = corte((1000, 500), (1250, 500), 1.0);
+        assert!((cabe - 0.8).abs() < 1e-6 && (desde - 0.2).abs() < 1e-6);
+        assert_eq!(corte((1080, 1920), (1000, 1920), 0.3), (1.0, 0.0));
+    }
+
     #[test]
     fn la_curva_va_de_0_a_1_sin_retroceder() {
         assert!(super::curva(0.0) < 0.001 && super::curva(1.0) > 0.999);

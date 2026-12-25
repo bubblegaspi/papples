@@ -17,6 +17,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use crate::idioma::t;
 use papples::video::{Encargo, Video};
 use wayland_client::Connection;
 
@@ -37,7 +38,7 @@ struct Servidor {
 pub fn servir(ruta: &Path, medida: (u32, u32), desde: f64) -> Result<(), String> {
     // SAFETY: la entrada estándar es de este proceso, y nadie más la usa.
     let enchufe = unsafe { UnixStream::from_raw_fd(0) };
-    enchufe.set_nonblocking(true).map_err(|e| format!("la entrada no es un socket: {e}"))?;
+    enchufe.set_nonblocking(true).map_err(|e| format!("{}: {e}", t("la entrada no es un socket", "the input is not a socket")))?;
     let conexion = Connection::connect_to_env().map_err(|e| e.to_string())?;
     let gl = Gl::nuevo(&conexion)?;
     let (texturas, fbos) = preparar(&gl.gl, medida)?;
@@ -56,6 +57,7 @@ pub fn servir(ruta: &Path, medida: (u32, u32), desde: f64) -> Result<(), String>
         ruta: ruta.to_owned(),
         ancho: medida.0,
         alto: medida.1,
+        foco: (0.5, 0.5),
         desde,
         buscar: gl::buscar,
         activar: Box::new(gl.compartido()?),
@@ -105,7 +107,7 @@ impl Servidor {
             gl.finish();
         }
         if let Err(e) = self.enchufe.write_all(&[n]) {
-            self.fin = Some(Err(format!("no se pudo entregar un cuadro: {e}")));
+            self.fin = Some(Err(format!("{}: {e}", t("no se pudo entregar un cuadro", "could not deliver a frame"))));
         }
     }
 
@@ -170,7 +172,7 @@ fn preparar(gl: &glow::Context, medida: (u32, u32)) -> Result<Preparadas, String
         let fbos = [gl.create_framebuffer()?, gl.create_framebuffer()?];
         match gl.get_error() {
             glow::NO_ERROR => Ok((texturas.try_into().map_err(|_| "texturas")?, fbos)),
-            e => Err(format!("error {e:#x} de OpenGL al crear las texturas")),
+            e => Err(format!("{} ({e:#x})", t("error de OpenGL al crear las texturas", "OpenGL error creating the textures"))),
         }
     }
 }

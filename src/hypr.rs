@@ -1,7 +1,8 @@
-//! Lo que Wayland no cuenta: si la sesión está bloqueada y en qué monitores hay algo a pantalla completa.
-//! Fuera de Hyprland no hay respuesta, y entonces el vídeo simplemente no se pausa por esto.
+//! Lo que Wayland no cuenta: si la sesión está bloqueada, qué hay en cada monitor y dónde está el cursor.
+//! Fuera de Hyprland no hay respuesta, y entonces lo que depende de esto simplemente no pasa.
 
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -50,38 +51,80 @@ pub fn bloqueada() -> bool {
     preguntar("locked").and_then(|v| v["locked"].as_bool()).unwrap_or(false)
 }
 
-/// Los monitores tapados por una ventana a pantalla completa.
-pub fn tapados() -> Vec<String> {
-    match (preguntar("monitors"), preguntar("clients")) {
-        (Some(m), Some(c)) => cuales(&m, &c),
-        _ => Vec::new(),
+/// Lo que hay en el escritorio de un monitor.
+#[derive(Debug, Default, PartialEq)]
+pub struct Vista {
+    /// Una ventana a pantalla completa lo tapa todo.
+    pub tapado: bool,
+    pub ventanas: bool,
+    /// Qué lugar ocupa el escritorio que se ve entre los de ese monitor, de 0 a 1.
+    pub sitio: f32,
+}
+
+pub fn mirar() -> BTreeMap<String, Vista> {
+    match (preguntar("monitors"), preguntar("clients"), preguntar("workspaces")) {
+        (Some(m), Some(c), Some(e)) => vistas(&m, &c, &e),
+        _ => BTreeMap::new(),
     }
 }
 
-fn cuales(monitores: &Value, ventanas: &Value) -> Vec<String> {
-    // 1 es maximizada: deja ver la barra y los huecos. 2 y 3 sí lo tapan todo.
-    let llenos: Vec<i64> = (ventanas.as_array().into_iter().flatten())
-        .filter(|v| v["fullscreen"].as_i64().unwrap_or(0) >= 2)
-        .filter_map(|v| v["workspace"]["id"].as_i64())
+/// Dónde está el cursor, en las coordenadas de todo el escritorio.
+pub fn cursor() -> Option<(f32, f32)> {
+    let v = preguntar("cursorpos")?;
+    Some((v["x"].as_f64()? as f32, v["y"].as_f64()? as f32))
+}
+
+fn vistas(monitores: &Value, ventanas: &Value, escritorios: &Value) -> BTreeMap<String, Vista> {
+    let lista = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    // (escritorio, si lo tapa todo). 1 es maximizada: deja ver la barra y los huecos. 2 y 3 sí lo tapan todo.
+    let puestas: Vec<(i64, bool)> = (lista(ventanas).iter())
+        .filter(|v| v["mapped"] != false && v["hidden"] != true)
+        .filter_map(|v| Some((v["workspace"]["id"].as_i64()?, v["fullscreen"].as_i64().unwrap_or(0) >= 2)))
         .collect();
-    (monitores.as_array().into_iter().flatten())
-        .filter(|m| ["activeWorkspace", "specialWorkspace"].iter().any(|w| m[*w]["id"].as_i64().is_some_and(|i| i != 0 && llenos.contains(&i))))
-        .filter_map(|m| m["name"].as_str().map(str::to_owned))
+    (lista(monitores).iter())
+        .filter_map(|m| {
+            let nombre = m["name"].as_str()?;
+            let activo = m["activeWorkspace"]["id"].as_i64();
+            let aqui = |i: i64| i != 0 && (activo == Some(i) || m["specialWorkspace"]["id"].as_i64() == Some(i));
+            let mut suyos: Vec<i64> =
+                lista(escritorios).iter().filter(|e| e["monitor"] == nombre).filter_map(|e| e["id"].as_i64()).filter(|&i| i > 0).collect();
+            suyos.sort_unstable();
+            let sitio = match (suyos.iter().position(|&i| Some(i) == activo), suyos.len()) {
+                (Some(i), n) if n > 1 => i as f32 / (n - 1) as f32,
+                _ => 0.5,
+            };
+            let tapado = puestas.iter().any(|&(i, llena)| llena && aqui(i));
+            Some((nombre.to_owned(), Vista { tapado, ventanas: puestas.iter().any(|&(i, _)| aqui(i)), sitio }))
+        })
         .collect()
 }
 
 #[cfg(test)]
 mod pruebas {
+    use super::*;
     use serde_json::json;
 
     #[test]
-    fn solo_el_monitor_con_pantalla_completa_a_la_vista() {
+    fn lo_que_se_ve_en_cada_monitor() {
         let m = json!([
-            { "name": "DP-3", "activeWorkspace": { "id": 1 }, "specialWorkspace": { "id": 0 } },
-            { "name": "DP-1", "activeWorkspace": { "id": 2 }, "specialWorkspace": { "id": 0 } },
+            { "name": "eDP-1", "activeWorkspace": { "id": 1 }, "specialWorkspace": { "id": 0 } },
+            { "name": "HDMI-A-1", "activeWorkspace": { "id": 4 }, "specialWorkspace": { "id": 0 } },
         ]);
-        let v = |f: i64, w: i64| json!({ "fullscreen": f, "workspace": { "id": w } });
-        assert_eq!(super::cuales(&m, &json!([v(2, 1), v(0, 2)])), ["DP-3"]);
-        assert_eq!(super::cuales(&m, &json!([v(1, 1), v(2, 7)])), Vec::<String>::new());
+        let e = json!([{ "id": 4, "monitor": "HDMI-A-1" }, { "id": 2, "monitor": "HDMI-A-1" }, { "id": 9, "monitor": "HDMI-A-1" },
+            { "id": -98, "monitor": "HDMI-A-1" }, { "id": 1, "monitor": "eDP-1" }]);
+        let v = |f: i64, w: i64| json!({ "fullscreen": f, "workspace": { "id": w }, "mapped": true });
+        let ver = |c: Value| {
+            let r = vistas(&m, &c, &e);
+            ["eDP-1", "HDMI-A-1"].map(|n| (r[n].tapado, r[n].ventanas, r[n].sitio))
+        };
+        assert_eq!(ver(json!([v(2, 1), v(0, 4)])), [(true, true, 0.5), (false, true, 0.5)]);
+        assert_eq!(ver(json!([v(1, 1), v(2, 7)])), [(false, true, 0.5), (false, false, 0.5)]);
+    }
+
+    #[test]
+    fn el_sitio_va_de_un_lado_al_otro() {
+        let e = json!([{ "id": 3, "monitor": "A" }, { "id": 5, "monitor": "A" }, { "id": 8, "monitor": "A" }]);
+        let en = |i: i64| vistas(&json!([{ "name": "A", "activeWorkspace": { "id": i } }]), &json!([]), &e)["A"].sitio;
+        assert_eq!([en(3), en(5), en(8)], [0.0, 0.5, 1.0]);
     }
 }
