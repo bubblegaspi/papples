@@ -1,10 +1,10 @@
 //! El proceso que dibuja los fondos: una superficie por monitor, debajo de todo.
 //!
 //! Un fondo nuevo se prepara mientras se sigue viendo el anterior, y los de una misma orden empiezan
-//! a la vez. De un vídeo se muestra enseguida su primer cuadro guardado, y mpv sigue desde ahí.
+//! a la vez. Si llega otro a media transición, la que había sigue debajo hasta acabar. De un vídeo se muestra enseguida su primer cuadro guardado, y mpv sigue desde ahí.
 
 use crate::ajustes::Ajustes;
-use crate::gl::{self, Cuadro, Gl, Lienzo, Paso, Textura};
+use crate::gl::{self, Cuadro, Gl, Lienzo, Nivel, Paso, Textura};
 use crate::hypr;
 use crate::idioma::t;
 use crate::imagen;
@@ -41,6 +41,8 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 /// Con un cuadro listo y sin que el monitor lo pida durante este tiempo, nadie está viendo el fondo.
 const TAPADO: Duration = Duration::from_millis(700);
 const REVISION: Duration = Duration::from_millis(500);
+/// Cuántas transiciones pueden ir a la vez en un monitor: cada una guarda su fondo en la tarjeta gráfica.
+const A_LA_VEZ: usize = 10;
 
 /// Un vídeo abierto; los monitores con el mismo archivo y la misma medida lo comparten.
 struct Pelicula {
@@ -115,6 +117,61 @@ impl Suave {
     }
 }
 
+/// Un fondo que está apareciendo sobre los anteriores.
+struct Entrada<F> {
+    fondo: F,
+    cambio: Cambio,
+    inicio: Instant,
+    origen: (f32, f32),
+}
+
+impl<F> Entrada<F> {
+    /// De 0 a 1, en tiempo.
+    fn va(&self) -> f32 {
+        self.inicio.elapsed().as_secs_f32() / self.cambio.dura.max(0.01)
+    }
+}
+
+/// El fondo que se ve entero y, encima, los que están entrando, cada uno a su ritmo.
+struct Pila<F> {
+    base: Option<F>,
+    entran: Vec<Entrada<F>>,
+}
+
+impl<F> Pila<F> {
+    /// El último que se pidió.
+    fn actual(&self) -> Option<&F> {
+        self.entran.last().map(|e| &e.fondo).or(self.base.as_ref())
+    }
+
+    fn todos(&self) -> impl Iterator<Item = &F> {
+        self.base.iter().chain(self.entran.iter().map(|e| &e.fondo))
+    }
+
+    fn poner(&mut self, fondo: F, cambio: Option<Cambio>, origen: (f32, f32)) {
+        // El primer fondo de un monitor aparece desde negro con un fundido corto, sin transición.
+        let cambio = if self.actual().is_some() { cambio } else { Some(Cambio { paso: Paso::Fundido, dura: 0.3 }) };
+        match cambio {
+            Some(cambio) => self.entran.push(Entrada { fondo, cambio, inicio: Instant::now(), origen }),
+            None => (self.base, self.entran) = (Some(fondo), Vec::new()),
+        }
+        if self.entran.len() > A_LA_VEZ {
+            self.asentar(0);
+        }
+    }
+
+    /// Esa entrada pasa a verse entera, y lo que tapa sobra.
+    fn asentar(&mut self, i: usize) {
+        self.base = self.entran.drain(..=i).next_back().map(|e| e.fondo);
+    }
+
+    fn acabar_las_hechas(&mut self) {
+        if let Some(i) = self.entran.iter().rposition(|e| e.va() >= 1.0) {
+            self.asentar(i);
+        }
+    }
+}
+
 struct Capa {
     salida: wl_output::WlOutput,
     nombre: String,
@@ -124,15 +181,12 @@ struct Capa {
     medida: (u32, u32),
     lienzo: Option<Lienzo>,
     ruta: Option<PathBuf>,
-    actual: Option<Fuente>,
-    previa: Option<Fuente>,
-    cambio: Option<(Cambio, Instant)>,
-    /// De dónde sale la transición.
-    origen: (f32, f32),
+    fondos: Pila<Fuente>,
     /// El sitio del escritorio que se ve, de 0 a 1, y cuánto se notan el desenfoque y la sombra.
     sitio: Suave,
     efecto: Suave,
-    despues: Option<(Fuente, Cambio)>,
+    /// Lo que se pone cuando acabe lo que haya, y de dónde sale.
+    despues: Option<(Fuente, Cambio, (f32, f32))>,
     esperando: Option<Instant>,
     sucia: bool,
 }
@@ -143,6 +197,13 @@ struct Lote {
     cambio: Option<Cambio>,
     faltan: Vec<(String, PathBuf)>,
     listas: Vec<(String, PathBuf, Fuente)>,
+}
+
+impl Lote {
+    fn olvidar(&mut self, monitores: &[String]) {
+        self.faltan.retain(|(m, _)| !monitores.contains(m));
+        self.listas.retain(|(m, _, _)| !monitores.contains(m));
+    }
 }
 
 enum Llegada {
@@ -381,12 +442,12 @@ impl App {
                 let cursor = self.cursor();
                 for c in self.capas.iter_mut().filter(|c| monitor.as_ref().is_none_or(|m| *m == c.nombre)) {
                     // Si ya se estaba probando, lo que toca enseñar es lo que venía después del negro.
-                    let fondo = c.despues.take().map(|(f, _)| f).or(c.actual.clone());
+                    let fondo = c.despues.take().map(|d| d.0).or(c.fondos.actual().cloned());
                     if let Some(fondo) = fondo {
-                        c.mostrar(Fuente::Imagen(self.negro.clone()), Some(Cambio { paso: Paso::Fundido, dura: 0.35 }));
+                        c.fondos.poner(Fuente::Imagen(self.negro.clone()), Some(Cambio { paso: Paso::Fundido, dura: 0.35 }), (0.5, 0.5));
                         // Sin transición, un cambio que no dura nada.
-                        c.origen = origen(&self.salidas, &c.salida, cursor);
-                        c.despues = Some((fondo, paso.map_or(Cambio { paso: Paso::Fundido, dura: 0.0 }, |paso| Cambio { paso, dura })));
+                        let cambio = paso.map_or(Cambio { paso: Paso::Fundido, dura: 0.0 }, |paso| Cambio { paso, dura });
+                        c.despues = Some((fondo, cambio, origen(&self.salidas, &c.salida, cursor)));
                     }
                 }
                 self.redibujar();
@@ -406,8 +467,8 @@ impl App {
             .capas
             .iter()
             .map(|c| {
-                let mut v = serde_json::json!({ "path": c.ruta, "size": [c.medida.0, c.medida.1], "changing": c.cambio.is_some() });
-                if let Some(Fuente::Video(p)) = &c.actual {
+                let mut v = serde_json::json!({ "path": c.ruta, "size": [c.medida.0, c.medida.1], "changing": !c.fondos.entran.is_empty() });
+                if let Some(Fuente::Video(p)) = c.fondos.actual() {
                     let video = p.video.borrow();
                     let d = video.datos();
                     v["video"] = serde_json::json!({
@@ -486,10 +547,10 @@ impl App {
     }
 
     fn poner(&mut self, fondos: Vec<(String, Pedido)>, cambio: Option<Cambio>) {
-        // Lo que estuviera a medias para estos monitores ya no hace falta.
-        for l in &mut self.lotes {
-            l.faltan.retain(|(m, _)| !fondos.iter().any(|(n, _)| n == m));
-            l.listas.retain(|(m, _, _)| !fondos.iter().any(|(n, _)| n == m));
+        if cambio.is_none() {
+            // Lo que estuviera a medias para estos monitores ya no hace falta. Con transición, se ve pasar.
+            let suyos: Vec<String> = fondos.iter().map(|(m, _)| m.clone()).collect();
+            self.lotes.iter_mut().for_each(|l| l.olvidar(&suyos));
         }
         self.numero += 1;
         let mut lote = Lote { numero: self.numero, cambio, faltan: Vec::new(), listas: Vec::new() };
@@ -600,12 +661,14 @@ impl App {
         let cursor = if self.lotes.iter().any(|l| l.faltan.is_empty() && l.cambio.is_some()) { self.cursor() } else { None };
         while let Some(i) = self.lotes.iter().position(|l| l.faltan.is_empty()) {
             let lote = self.lotes.remove(i);
+            // Uno pedido antes que llegue más tarde ya no puede taparlo.
+            let suyos: Vec<String> = lote.listas.iter().map(|(m, _, _)| m.clone()).collect();
+            self.lotes[..i].iter_mut().for_each(|l| l.olvidar(&suyos));
             for (monitor, ruta, fuente) in lote.listas {
                 if let Some(c) = self.capas.iter_mut().find(|c| c.nombre == monitor) {
                     c.ruta = Some(ruta);
                     c.despues = None;
-                    c.origen = origen(&self.salidas, &c.salida, cursor);
-                    c.mostrar(fuente, lote.cambio);
+                    c.fondos.poner(fuente, lote.cambio, origen(&self.salidas, &c.salida, cursor));
                 }
             }
         }
@@ -627,7 +690,7 @@ impl App {
             if cambio {
                 for i in 0..self.capas.len() {
                     let c = &self.capas[i];
-                    if [&c.actual, &c.previa].into_iter().flatten().any(|f| f.es(&p)) {
+                    if c.fondos.todos().any(|f| f.es(&p)) {
                         self.dibujar(i);
                     }
                 }
@@ -660,7 +723,7 @@ impl App {
     /// Un vídeo que nadie ve (pantalla bloqueada, juego en pantalla completa, monitor apagado) no se decodifica.
     fn revisar_pausas(&mut self) {
         for p in self.peliculas.iter().filter_map(Weak::upgrade) {
-            let suya = |c: &&Capa| [&c.actual, &c.previa].into_iter().flatten().chain(c.despues.as_ref().map(|d| &d.0)).any(|f| f.es(&p));
+            let suya = |c: &&Capa| c.fondos.todos().chain(c.despues.as_ref().map(|d| &d.0)).any(|f| f.es(&p));
             let en_lote = self.lotes.iter().any(|l| l.listas.iter().any(|(_, _, f)| f.es(&p)));
             let visible = en_lote || self.capas.iter().filter(suya).any(|c| !self.tapados.contains(&c.nombre) && c.esperando.is_none_or(|t| t.elapsed() < TAPADO));
             p.video.borrow().pausar(self.pausa || self.bloqueada || !visible);
@@ -701,35 +764,28 @@ impl App {
             c.sucia = true;
             return;
         }
-        let (Some(lienzo), Some(nuevo)) = (&mut c.lienzo, c.actual.as_ref().and_then(Fuente::textura)) else { return };
-        c.sucia = !c.sitio.quieto() || !c.efecto.quieto();
-        let (mut paso, mut avance) = (Paso::Fundido, 1.0);
-        if let Some((cambio, inicio)) = c.cambio {
-            let t = inicio.elapsed().as_secs_f32() / cambio.dura.max(0.01);
-            if t < 1.0 {
-                (paso, avance) = (cambio.paso, curva(t));
-                c.sucia = true;
-            } else {
-                c.cambio = None;
-                c.previa = None;
-                if let Some((fuente, cambio)) = c.despues.take() {
-                    c.mostrar(fuente, Some(cambio));
-                    return self.dibujar(i);
-                }
-            }
+        c.fondos.acabar_las_hechas();
+        if c.fondos.entran.is_empty()
+            && let Some((fuente, cambio, origen)) = c.despues.take()
+        {
+            c.fondos.poner(fuente, Some(cambio), origen);
         }
-        let previo = c.previa.as_ref().and_then(Fuente::textura).unwrap_or(self.negro.id);
+        let Some(lienzo) = &mut c.lienzo else { return };
+        if c.fondos.actual().and_then(Fuente::textura).is_none() {
+            return;
+        }
+        c.sucia = !c.sitio.quieto() || !c.efecto.quieto() || !c.fondos.entran.is_empty();
         let s = c.capa.wl_surface();
         s.frame(&self.qh, FrameCallbackData(s.clone()));
-        let sitio = c.sitio.valor();
-        let corte = |f: &Option<Fuente>| f.as_ref().map_or((1.0, 0.0), |f| corte(c.medida, f.medida(), sitio));
+        let (sitio, medida) = (c.sitio.valor(), c.medida);
+        let nivel = |f: &Fuente, paso, avance, origen| {
+            Some(Nivel { textura: f.textura()?, corte: corte(medida, f.medida(), sitio), paso, avance, origen })
+        };
+        let base = c.fondos.base.as_ref().and_then(|f| nivel(f, Paso::Fundido, 1.0, (0.5, 0.5)));
+        let negro = Nivel { textura: self.negro.id, corte: (1.0, 0.0), paso: Paso::Fundido, avance: 1.0, origen: (0.5, 0.5) };
+        let entran = c.fondos.entran.iter().filter_map(|e| nivel(&e.fondo, e.cambio.paso, curva(e.va().min(1.0)), e.origen));
         let cuadro = Cuadro {
-            previo,
-            nuevo,
-            cortes: [corte(&c.previa), corte(&c.actual)],
-            paso,
-            avance,
-            origen: c.origen,
+            niveles: std::iter::once(base.unwrap_or(negro)).chain(entran).collect(),
             efecto: c.efecto.valor(),
             desenfoque: self.ajustes.desenfoque as f32 / 100.0,
             sombra: self.ajustes.sombra as f32 / 100.0,
@@ -742,16 +798,6 @@ impl App {
 
     fn indice(&self, s: &wl_surface::WlSurface) -> Option<usize> {
         self.capas.iter().position(|c| c.capa.wl_surface() == s)
-    }
-}
-
-impl Capa {
-    fn mostrar(&mut self, fuente: Fuente, cambio: Option<Cambio>) {
-        let previa = self.actual.replace(fuente);
-        // El primer fondo de un monitor aparece desde negro con un fundido corto, sin transición.
-        let cambio = if previa.is_some() { cambio } else { Some(Cambio { paso: Paso::Fundido, dura: 0.3 }) };
-        self.cambio = cambio.map(|c| (c, Instant::now()));
-        self.previa = previa.filter(|_| cambio.is_some());
     }
 }
 
@@ -900,10 +946,7 @@ impl OutputHandler for App {
             medida: (0, 0),
             lienzo: None,
             ruta: None,
-            actual: None,
-            previa: None,
-            cambio: None,
-            origen: (0.5, 0.5),
+            fondos: Pila { base: None, entran: Vec::new() },
             sitio: Suave::en(0.5, 0.6),
             efecto: Suave::en(0.0, 0.35),
             despues: None,
@@ -946,14 +989,48 @@ smithay_client_toolkit::delegate_dispatch2!(App);
 
 #[cfg(test)]
 mod pruebas {
+    use super::*;
+
     #[test]
     fn solo_se_desliza_lo_que_sobra() {
-        use super::corte;
         assert_eq!(corte((1920, 1080), (1920, 1080), 1.0), (1.0, 0.0));
         assert_eq!(corte((1920, 1080), (1, 1), 1.0), (1.0, 0.0));
         let (cabe, desde) = corte((1000, 500), (1250, 500), 1.0);
         assert!((cabe - 0.8).abs() < 1e-6 && (desde - 0.2).abs() < 1e-6);
         assert_eq!(corte((1080, 1920), (1000, 1920), 0.3), (1.0, 0.0));
+    }
+
+    fn pila(dura: &[f32]) -> Pila<usize> {
+        let mut p = Pila { base: Some(0), entran: Vec::new() };
+        dura.iter().enumerate().for_each(|(i, d)| p.poner(i + 1, Some(Cambio { paso: Paso::Onda, dura: *d }), (0.5, 0.5)));
+        p
+    }
+
+    fn ahora(p: &Pila<usize>) -> Vec<usize> {
+        p.todos().copied().collect()
+    }
+
+    #[test]
+    fn las_transiciones_seguidas_van_a_la_vez() {
+        let mut p = pila(&[60.0, 60.0, 60.0]);
+        p.acabar_las_hechas();
+        assert_eq!((ahora(&p), p.actual()), (vec![0, 1, 2, 3], Some(&3)));
+        // Al acabar una, sobra lo que tapa, aunque lo de debajo no hubiera acabado; lo de encima sigue.
+        p.entran[1].inicio -= Duration::from_secs(61);
+        p.acabar_las_hechas();
+        assert_eq!((ahora(&p), p.base), (vec![2, 3], Some(2)));
+        // Sin transición se corta todo.
+        p.poner(9, None, (0.5, 0.5));
+        assert_eq!(ahora(&p), [9]);
+    }
+
+    #[test]
+    fn no_se_guardan_infinitas() {
+        let p = pila(&[60.0; 25]);
+        assert_eq!((p.entran.len(), p.base, p.actual()), (A_LA_VEZ, Some(15), Some(&25)));
+        let mut vacia = Pila { base: None, entran: Vec::new() };
+        vacia.poner(1, None, (0.5, 0.5));
+        assert!(vacia.base.is_none() && vacia.entran[0].cambio.paso == Paso::Fundido);
     }
 
     #[test]

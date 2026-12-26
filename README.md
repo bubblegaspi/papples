@@ -42,7 +42,8 @@ papples status                                              # qué se ve en cada
 papples quit
 ```
 
-Transiciones: `none`, `fade`, `grow`, `outer`, `wipe`, `wave`, `left` y `random`.
+Transiciones: `none`, `fade`, `grow`, `outer`, `wipe`, `wave`, `left` y `random`. Si se cambia de fondo a media transición, la
+que iba sigue hasta acabar y la nueva empieza encima.
 
 Un monitor que se conecta sin tener nada pedido toma el fondo de `all` o, si no hay, el de otro. Los nombres de los monitores
 salen en `papples status`.

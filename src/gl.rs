@@ -1,4 +1,4 @@
-//! EGL sobre Wayland y el dibujo de un fondo, o del paso de uno a otro.
+//! EGL sobre Wayland y el dibujo de los fondos de un monitor, unos sobre otros mientras cambian.
 
 use crate::idioma::t;
 use glow::HasContext;
@@ -67,16 +67,21 @@ impl Drop for Borroso {
     }
 }
 
-/// Lo que se ve en un monitor en un instante.
-pub struct Cuadro {
-    pub previo: glow::Texture,
-    pub nuevo: glow::Texture,
-    /// Qué franja de cada textura se ve, a lo ancho: cuánto y desde dónde.
-    pub cortes: [(f32, f32); 2],
+/// Un fondo, entero o apareciendo sobre los de debajo.
+pub struct Nivel {
+    pub textura: glow::Texture,
+    /// Qué franja de la textura se ve, a lo ancho: cuánto y desde dónde.
+    pub corte: (f32, f32),
     pub paso: Paso,
     pub avance: f32,
     /// De dónde salen `grow` y `outer`, de 0 a 1.
     pub origen: (f32, f32),
+}
+
+/// Lo que se ve en un monitor en un instante.
+pub struct Cuadro {
+    /// De abajo arriba; el primero, entero.
+    pub niveles: Vec<Nivel>,
     /// Cuánto se nota lo que sigue, de 0 a 1.
     pub efecto: f32,
     pub desenfoque: f32,
@@ -119,13 +124,13 @@ void main() {
     gl_Position = vec4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
 }";
 
-/// `d` va de 0 (cambia primero) a 1 (cambia al final), con el borde suavizado.
+/// `d` va de 0 (cambia primero) a 1 (cambia al final), con el borde suavizado. Lo que aún no cambia queda transparente.
+/// El desenfoque y la sombra van en cada nivel: da lo mismo que ponerlos sobre la mezcla.
 const PIXELES: &str = "#version 300 es
 precision highp float;
-uniform sampler2D previo, nuevo;
-uniform sampler2D borrosa;
+uniform sampler2D fondo, borrosa;
 uniform float avance, aspecto, desenfoque, sombra;
-uniform vec2 origen, corte_previo, corte_nuevo;
+uniform vec2 origen, corte;
 uniform int paso;
 in vec2 p;
 out vec4 color;
@@ -143,14 +148,13 @@ void main() {
     if (paso == 5) d = p.x;
     float m = paso == 0 ? avance : smoothstep(d, d + borde, avance * (1.0 + borde));
     if (avance >= 1.0) m = 1.0;
-    vec2 u = vec2(corte_previo.y + p.x * corte_previo.x, p.y), v = vec2(corte_nuevo.y + p.x * corte_nuevo.x, p.y);
-    vec3 c = mix(texture(previo, u).rgb, texture(nuevo, v).rgb, m);
+    vec3 c = texture(fondo, vec2(corte.y + p.x * corte.x, p.y)).rgb;
     if (desenfoque > 0.0) {
         // El ruido, de menos de un tono, evita que se vean escalones en los degradados.
         float ruido = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
         c = mix(c, texture(borrosa, vec2(p.x, 1.0 - p.y)).rgb + ruido / 255.0, desenfoque);
     }
-    color = vec4(c * (1.0 - sombra), 1.0);
+    color = vec4(c * (1.0 - sombra), m);
 }";
 
 /// Un desenfoque gaussiano en una dirección. `salto` es la distancia entre muestras.
@@ -325,7 +329,7 @@ impl Gl {
             if let Some(b) = borroso {
                 gl.viewport(0, 0, b.ancho, b.alto);
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(b.fbos[0]));
-                self.fondo(c, l, None, 0.0, 0.0);
+                self.fondos(c, l, None, 0.0, 0.0);
                 gl.use_program(Some(self.difuso));
                 gl.active_texture(glow::TEXTURE0);
                 gl.uniform_1_i32(gl.get_uniform_location(self.difuso, "origen").as_ref(), 0);
@@ -341,8 +345,8 @@ impl Gl {
             }
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.viewport(0, 0, l.ancho as i32, l.alto as i32);
-            self.fondo(c, l, borroso.map(|b| b.texturas[0]), desenfoque, c.sombra * c.efecto);
-            for unidad in (0..3).rev() {
+            self.fondos(c, l, borroso.map(|b| b.texturas[0]), desenfoque, c.sombra * c.efecto);
+            for unidad in (0..2).rev() {
                 gl.active_texture(glow::TEXTURE0 + unidad);
                 gl.bind_texture(glow::TEXTURE_2D, None);
             }
@@ -354,27 +358,34 @@ impl Gl {
 
     /// # Safety
     /// El contexto tiene que estar activo, con el destino ya elegido.
-    unsafe fn fondo(&self, c: &Cuadro, l: &Lienzo, borrosa: Option<glow::Texture>, desenfoque: f32, sombra: f32) {
+    unsafe fn fondos(&self, c: &Cuadro, l: &Lienzo, borrosa: Option<glow::Texture>, desenfoque: f32, sombra: f32) {
         let gl = &self.gl;
         unsafe {
             gl.use_program(Some(self.programa));
             let donde = |n: &str| gl.get_uniform_location(self.programa, n);
-            let texturas = [("previo", c.previo), ("nuevo", c.nuevo), ("borrosa", borrosa.unwrap_or(c.nuevo))];
-            for (unidad, (nombre, textura)) in texturas.into_iter().enumerate() {
-                gl.active_texture(glow::TEXTURE0 + unidad as u32);
-                gl.bind_texture(glow::TEXTURE_2D, Some(textura));
-                gl.uniform_1_i32(donde(nombre).as_ref(), unidad as i32);
-            }
-            for (nombre, valor) in
-                [("avance", c.avance), ("aspecto", l.ancho as f32 / l.alto as f32), ("desenfoque", desenfoque), ("sombra", sombra)]
-            {
+            for (nombre, valor) in [("aspecto", l.ancho as f32 / l.alto as f32), ("desenfoque", desenfoque), ("sombra", sombra)] {
                 gl.uniform_1_f32(donde(nombre).as_ref(), valor);
             }
-            for (nombre, (a, b)) in [("origen", c.origen), ("corte_previo", c.cortes[0]), ("corte_nuevo", c.cortes[1])] {
-                gl.uniform_2_f32(donde(nombre).as_ref(), a, b);
+            gl.uniform_1_i32(donde("fondo").as_ref(), 0);
+            gl.uniform_1_i32(donde("borrosa").as_ref(), 1);
+            let [avance, paso, origen, corte] = ["avance", "paso", "origen", "corte"].map(donde);
+            // El alfa del destino no cambia: la superficie sigue siendo opaca.
+            gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::ZERO, glow::ONE);
+            for (i, n) in c.niveles.iter().enumerate() {
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(borrosa.unwrap_or(n.textura)));
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(n.textura));
+                gl.uniform_1_f32(avance.as_ref(), n.avance);
+                gl.uniform_1_i32(paso.as_ref(), n.paso as i32);
+                gl.uniform_2_f32(origen.as_ref(), n.origen.0, n.origen.1);
+                gl.uniform_2_f32(corte.as_ref(), n.corte.0, n.corte.1);
+                if i == 1 {
+                    gl.enable(glow::BLEND);
+                }
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
             }
-            gl.uniform_1_i32(donde("paso").as_ref(), c.paso as i32);
-            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.disable(glow::BLEND);
         }
     }
 
