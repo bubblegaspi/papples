@@ -29,13 +29,20 @@ pub fn leer_sucesos(mut s: &UnixStream) -> Option<bool> {
             Ok(0) => return None,
             Ok(n) => {
                 let texto = String::from_utf8_lossy(&datos[..n]);
-                importa |= ["fullscreen>>", "workspace", "special", "window>>", "windowv2>>", "focusedmon", "monitor"].iter().any(|p| texto.contains(p));
+                importa |= texto.lines().any(cambia_lo_que_se_ve);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Some(importa),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return None,
         }
     }
+}
+
+/// Pasar de una ventana a otra es lo que más avisa, y no cambia nada de aquí.
+fn cambia_lo_que_se_ve(aviso: &str) -> bool {
+    let nombre = aviso.split(">>").next().unwrap_or_default();
+    ["fullscreen", "openwindow", "closewindow", "movewindow", "focusedmon"].contains(&nombre)
+        || ["workspace", "special", "monitor"].iter().any(|p| nombre.contains(p))
 }
 
 fn preguntar(que: &str) -> Option<Value> {
@@ -119,6 +126,14 @@ mod pruebas {
         };
         assert_eq!(ver(json!([v(2, 1), v(0, 4)])), [(true, true, 0.5), (false, true, 0.5)]);
         assert_eq!(ver(json!([v(1, 1), v(2, 7)])), [(false, true, 0.5), (false, false, 0.5)]);
+    }
+
+    #[test]
+    fn solo_importan_los_avisos_que_cambian_algo() {
+        let si = ["workspace>>2", "openwindow>>5,1,kitty,uno>>dos", "fullscreen>>1", "activespecial>>,DP-1", "monitoradded>>DP-3", "moveworkspace>>2,DP-1"];
+        assert!(si.iter().all(|a| cambia_lo_que_se_ve(a)));
+        let no = ["activewindow>>kitty,workspace>>", "activewindowv2>>55d", "windowtitle>>55d", "activelayout>>teclado,es", ""];
+        assert!(!no.iter().any(|a| cambia_lo_que_se_ve(a)));
     }
 
     #[test]

@@ -299,6 +299,8 @@ struct App {
     pausa: bool,
     bloqueada: bool,
     tapados: Vec<String>,
+    /// Si lo que se sabe de Hyprland está al día. Cuando nada depende de ello, no se le pregunta.
+    al_dia: bool,
     llegadas: Sender<Llegada>,
     ping: Ping,
     fin: Option<i32>,
@@ -368,6 +370,7 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
         pausa: false,
         bloqueada: false,
         tapados: Vec::new(),
+        al_dia: false,
         llegadas,
         ping,
         fin: None,
@@ -394,6 +397,9 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
         .insert_source(Timer::from_duration(REVISION), |_, _, app: &mut App| {
             // Solo se pregunta si hay algún vídeo.
             app.bloqueada = app.peliculas.iter().any(|p| p.strong_count() > 0) && hypr::bloqueada();
+            if !app.al_dia && app.importa_hyprland() {
+                app.mirar_escritorios();
+            }
             app.revisar_pausas();
             app.revisar_pases();
             app.revisar_esperas();
@@ -841,16 +847,28 @@ impl App {
         }
     }
 
+    /// Si algo depende de las ventanas o del escritorio: un vídeo o un pase, que paran si los tapan, o los efectos.
+    fn importa_hyprland(&self) -> bool {
+        let a = &self.ajustes;
+        a.desenfoque > 0 || a.sombra > 0 || a.deslizar > 0 || !self.pases.is_empty() || self.peliculas.iter().any(|p| p.strong_count() > 0)
+    }
+
     /// Pone al día lo que depende de las ventanas y del escritorio que se ve.
     fn mirar_escritorios(&mut self) {
+        self.al_dia = self.importa_hyprland();
+        if !self.al_dia {
+            self.tapados.clear();
+            self.capas.iter_mut().for_each(|c| c.efecto = Suave::en(0.0, c.efecto.dura));
+            return;
+        }
         let vistas = hypr::mirar();
         self.tapados = vistas.iter().filter(|(_, v)| v.tapado).map(|(m, _)| m.clone()).collect();
         let efectos = self.ajustes.desenfoque > 0 || self.ajustes.sombra > 0;
         for i in 0..self.capas.len() {
             let c = &mut self.capas[i];
             let Some(v) = vistas.get(&c.nombre) else { continue };
-            // Los dos, sin cortar en el primero.
-            if c.sitio.ir(v.sitio) | c.efecto.ir((efectos && v.ventanas) as u8 as f32) {
+            // Los dos, sin cortar en el primero. Si no se desliza, cambiar de sitio no se nota.
+            if (c.sitio.ir(v.sitio) && self.ajustes.deslizar > 0) | c.efecto.ir((efectos && v.ventanas) as u8 as f32) {
                 self.dibujar(i);
             }
         }
