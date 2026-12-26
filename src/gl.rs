@@ -250,6 +250,19 @@ void main() {
     color = vec4(suma / total, 1.0);
 }";
 
+#[link(name = "wayland-client")]
+unsafe extern "C" {
+    fn wl_display_dispatch_pending(pantalla: *mut c_void) -> i32;
+}
+
+/// El controlador de NVIDIA deja un aviso por cuadro en la cola por defecto de Wayland. wayland-client usa otra y no
+/// la mira nunca, así que se quedaban en memoria para siempre: hay que atenderla aparte.
+pub fn atender_cola(conexion: &Connection) {
+    // SAFETY: el puntero es el wl_display de la conexión, que sigue viva. No lee del compositor: solo reparte lo que ya
+    // llegó, y si la conexión se rompió lo dice la fuente de Wayland del bucle.
+    unsafe { wl_display_dispatch_pending(conexion.backend().display_ptr() as *mut c_void) };
+}
+
 impl Gl {
     pub fn nuevo(conexion: &Connection) -> Result<Self, String> {
         let egl = egl::Instance::new(egl::Static);

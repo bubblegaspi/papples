@@ -487,7 +487,7 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
         ping,
         fin: None,
     };
-    WaylandSource::new(conexion, cola).insert(bucle.clone()).map_err(|e| e.to_string())?;
+    WaylandSource::new(conexion.clone(), cola).insert(bucle.clone()).map_err(|e| e.to_string())?;
     let error = |e: &dyn std::fmt::Display| format!("{}: {e}", t("bucle de eventos", "event loop"));
     bucle
         .insert_source(recibir, |e, _, app: &mut App| {
@@ -536,6 +536,7 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
             eprintln!("papples: {}: {e}", t("se perdió la conexión con el compositor", "lost the connection to the compositor"));
             return Ok(crate::NO_INSISTIR);
         }
+        gl::atender_cola(&conexion);
     }
     Ok(app.fin.unwrap_or(0))
 }
