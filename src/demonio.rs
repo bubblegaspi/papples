@@ -29,9 +29,9 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use papples::video::{Encargo, Video};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_surface};
@@ -52,29 +52,56 @@ struct Pelicula {
     primero: RefCell<Option<Textura>>,
 }
 
+/// Una imagen abierta, o abriéndose; se comparte igual que los vídeos.
+struct Foto {
+    pedido: Pedido,
+    medida: (u32, u32),
+    version: Version,
+    textura: RefCell<Option<Textura>>,
+}
+
+/// Fecha y tamaño del archivo: con el mismo nombre puede haber después otra imagen.
+type Version = Option<(SystemTime, u64)>;
+
+fn version(ruta: &Path) -> Version {
+    let datos = std::fs::metadata(ruta).ok()?;
+    Some((datos.modified().ok()?, datos.len()))
+}
+
 #[derive(Clone)]
 enum Fuente {
-    Imagen(Rc<Textura>),
+    Imagen(Rc<Foto>),
     Video(Rc<Pelicula>),
 }
 
 impl Fuente {
     fn textura(&self) -> Option<glow::Texture> {
         match self {
-            Self::Imagen(t) => Some(t.id),
+            Self::Imagen(f) => f.textura.borrow().as_ref().map(|t| t.id),
             Self::Video(p) => p.video.borrow().textura().or(p.primero.borrow().as_ref().map(|t| t.id)),
         }
     }
 
     fn medida(&self) -> (u32, u32) {
         match self {
-            Self::Imagen(t) => t.medida,
+            Self::Imagen(f) => f.medida,
             Self::Video(p) => p.medida,
         }
     }
 
-    fn es(&self, p: &Rc<Pelicula>) -> bool {
-        matches!(self, Self::Video(q) if Rc::ptr_eq(p, q))
+    fn es(&self, otra: &Self) -> bool {
+        match (self, otra) {
+            (Self::Imagen(a), Self::Imagen(b)) => Rc::ptr_eq(a, b),
+            (Self::Video(a), Self::Video(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    fn ruta(&self) -> &Path {
+        match self {
+            Self::Imagen(f) => &f.pedido.ruta,
+            Self::Video(p) => &p.pedido.ruta,
+        }
     }
 }
 
@@ -193,7 +220,6 @@ struct Capa {
 
 /// Los fondos de una orden, hasta que estén todos.
 struct Lote {
-    numero: u64,
     cambio: Option<Cambio>,
     faltan: Vec<(String, PathBuf)>,
     listas: Vec<(String, PathBuf, Fuente)>,
@@ -207,7 +233,7 @@ impl Lote {
 }
 
 enum Llegada {
-    Imagen { lote: u64, monitor: String, medida: (u32, u32), imagen: Result<RgbaImage, String> },
+    Imagen { pedido: Pedido, medida: (u32, u32), version: Version, imagen: Result<RgbaImage, String> },
     /// El primer cuadro de un vídeo que ya se vio antes.
     Cuadro { pedido: Pedido, medida: (u32, u32), imagen: RgbaImage },
 }
@@ -222,13 +248,13 @@ struct App {
     gl: Gl,
     capas: Vec<Capa>,
     peliculas: Vec<Weak<Pelicula>>,
+    fotos: Vec<Weak<Foto>>,
     lotes: Vec<Lote>,
-    numero: u64,
     /// Lo que se pidió para cada monitor, también para los que ahora no están.
     pedidos: BTreeMap<String, Pedido>,
     pases: BTreeMap<String, Pase>,
     ajustes: Ajustes,
-    negro: Rc<Textura>,
+    negro: Rc<Foto>,
     pausa: bool,
     bloqueada: bool,
     tapados: Vec<String>,
@@ -273,7 +299,12 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
     let (llegadas, recibir) = channel::channel();
     let (ping, fuente_ping) = ping::make_ping().map_err(|e| e.to_string())?;
     let gl = Gl::nuevo(&conexion)?;
-    let negro = Rc::new(gl.textura(&[0, 0, 0, 255], 1, 1));
+    let negro = Rc::new(Foto {
+        pedido: Pedido { ruta: PathBuf::new(), foco: (0.5, 0.5) },
+        medida: (1, 1),
+        version: None,
+        textura: RefCell::new(Some(gl.textura(&[0, 0, 0, 255], 1, 1))),
+    });
     let (pedidos, pases) = orden::recordados();
     let mut app = App {
         registro: RegistryState::new(&globales),
@@ -285,8 +316,8 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
         gl,
         capas: Vec::new(),
         peliculas: Vec::new(),
+        fotos: Vec::new(),
         lotes: Vec::new(),
-        numero: 0,
         pedidos,
         pases,
         ajustes: Ajustes::leer(),
@@ -552,38 +583,46 @@ impl App {
             let suyos: Vec<String> = fondos.iter().map(|(m, _)| m.clone()).collect();
             self.lotes.iter_mut().for_each(|l| l.olvidar(&suyos));
         }
-        self.numero += 1;
-        let mut lote = Lote { numero: self.numero, cambio, faltan: Vec::new(), listas: Vec::new() };
+        let mut lote = Lote { cambio, faltan: Vec::new(), listas: Vec::new() };
         for (monitor, pedido) in fondos {
             // Un monitor que no está o aún no tiene medida toma su fondo al aparecer, con `le_toca`.
             let Some(c) = self.capas.iter().find(|c| c.nombre == monitor && c.medida.0 > 0) else { continue };
             // Para deslizarse hace falta que sobre fondo a los lados.
             let medida = (c.medida.0 + c.medida.0 * self.ajustes.deslizar / 100, c.medida.1);
             let ruta = pedido.ruta.clone();
-            if imagen::es_video(&ruta) {
-                match self.pelicula(&pedido, medida) {
-                    Ok(p) => {
-                        let fuente = Fuente::Video(p);
-                        if fuente.textura().is_some() {
-                            lote.listas.push((monitor, ruta, fuente));
-                        } else {
-                            lote.listas.push((monitor.clone(), ruta.clone(), fuente));
-                            lote.faltan.push((monitor, ruta));
-                        }
+            let fuente = if imagen::es_video(&ruta) { self.pelicula(&pedido, medida).map(Fuente::Video) } else { Ok(Fuente::Imagen(self.foto(&pedido, medida))) };
+            match fuente {
+                Ok(fuente) => {
+                    if fuente.textura().is_none() {
+                        lote.faltan.push((monitor.clone(), ruta.clone()));
                     }
-                    Err(e) => eprintln!("papples: {}: {e}", ruta.display()),
+                    lote.listas.push((monitor, ruta, fuente));
                 }
-            } else {
-                let (enviar, numero) = (self.llegadas.clone(), self.numero);
-                lote.faltan.push((monitor.clone(), ruta.clone()));
-                std::thread::spawn(move || {
-                    let imagen = imagen::abrir(&ruta, medida.0, medida.1, pedido.foco);
-                    let _ = enviar.send(Llegada::Imagen { lote: numero, monitor, medida, imagen });
-                });
+                Err(e) => eprintln!("papples: {}: {e}", ruta.display()),
             }
         }
         self.lotes.push(lote);
         self.estrenar();
+    }
+
+    fn foto(&mut self, pedido: &Pedido, medida: (u32, u32)) -> Rc<Foto> {
+        let version = version(&pedido.ruta);
+        self.fotos.retain(|f| f.strong_count() > 0);
+        if let Some(f) = self.la_foto(pedido, medida, version) {
+            return f;
+        }
+        let (enviar, suyo) = (self.llegadas.clone(), pedido.clone());
+        std::thread::spawn(move || {
+            let imagen = imagen::abrir(&suyo.ruta, medida.0, medida.1, suyo.foco);
+            let _ = enviar.send(Llegada::Imagen { pedido: suyo, medida, version, imagen });
+        });
+        let f = Rc::new(Foto { pedido: pedido.clone(), medida, version, textura: RefCell::new(None) });
+        self.fotos.push(Rc::downgrade(&f));
+        f
+    }
+
+    fn la_foto(&self, pedido: &Pedido, medida: (u32, u32), version: Version) -> Option<Rc<Foto>> {
+        self.fotos.iter().filter_map(Weak::upgrade).find(|f| f.pedido == *pedido && f.medida == medida && f.version == version)
     }
 
     fn pelicula(&mut self, pedido: &Pedido, medida: (u32, u32)) -> Result<Rc<Pelicula>, String> {
@@ -629,31 +668,32 @@ impl App {
     }
 
     fn llega(&mut self, l: Llegada) {
-        let (lote, monitor, medida, imagen) = match l {
-            Llegada::Imagen { lote, monitor, medida, imagen } => (lote, monitor, medida, imagen),
+        let listos = match l {
+            Llegada::Imagen { pedido, medida, version, imagen } => {
+                let Some(f) = self.la_foto(&pedido, medida, version).filter(|f| f.textura.borrow().is_none()) else { return };
+                let fallo = match imagen {
+                    Ok(pixeles) => {
+                        self.gl.suelto();
+                        *f.textura.borrow_mut() = Some(self.gl.textura(&pixeles, medida.0, medida.1));
+                        None
+                    }
+                    Err(e) => Some(e),
+                };
+                self.lista(&Fuente::Imagen(f), fallo)
+            }
             Llegada::Cuadro { pedido, medida, imagen } => {
                 let Some(p) = self.peliculas.iter().filter_map(Weak::upgrade).find(|p| p.pedido == pedido && p.medida == medida) else { return };
-                if p.video.borrow().textura().is_none() {
-                    self.gl.suelto();
-                    *p.primero.borrow_mut() = Some(self.gl.textura(&imagen, medida.0, medida.1));
-                    self.lista(&p, None);
-                    self.estrenar();
+                if p.video.borrow().textura().is_some() {
+                    return;
                 }
-                return;
+                self.gl.suelto();
+                *p.primero.borrow_mut() = Some(self.gl.textura(&imagen, medida.0, medida.1));
+                self.lista(&Fuente::Video(p), None)
             }
         };
-        let Some(l) = self.lotes.iter_mut().find(|l| l.numero == lote) else { return };
-        let Some(i) = l.faltan.iter().position(|(m, _)| *m == monitor) else { return };
-        let (monitor, ruta) = l.faltan.remove(i);
-        match imagen {
-            Ok(pixeles) => {
-                self.gl.suelto();
-                let t = Rc::new(self.gl.textura(&pixeles, medida.0, medida.1));
-                l.listas.push((monitor, ruta, Fuente::Imagen(t)));
-            }
-            Err(e) => eprintln!("papples: {e}"),
+        if listos {
+            self.estrenar();
         }
-        self.estrenar();
     }
 
     /// Pone los lotes que ya están completos, todos sus monitores a la vez.
@@ -685,12 +725,13 @@ impl App {
             let cambio = p.video.borrow_mut().tomar();
             let fallo = p.video.borrow().fallo();
             if cambio || fallo.is_some() {
-                listos |= self.lista(&p, fallo);
+                listos |= self.lista(&Fuente::Video(p.clone()), fallo);
             }
             if cambio {
+                let suyo = Fuente::Video(p);
                 for i in 0..self.capas.len() {
                     let c = &self.capas[i];
-                    if c.fondos.todos().any(|f| f.es(&p)) {
+                    if c.fondos.todos().any(|f| f.es(&suyo)) {
                         self.dibujar(i);
                     }
                 }
@@ -701,11 +742,11 @@ impl App {
         }
     }
 
-    /// Un vídeo ya tiene algo que enseñar, o no lo tendrá. Devuelve si algún lote lo esperaba.
-    fn lista(&mut self, p: &Rc<Pelicula>, fallo: Option<String>) -> bool {
+    /// Una imagen o un vídeo ya tiene algo que enseñar, o no lo tendrá. Devuelve si algún lote lo esperaba.
+    fn lista(&mut self, fuente: &Fuente, fallo: Option<String>) -> bool {
         let mut esperado = false;
         for l in &mut self.lotes {
-            let suyos: Vec<String> = l.listas.iter().filter(|(_, _, f)| f.es(p)).map(|(m, _, _)| m.clone()).collect();
+            let suyos: Vec<String> = l.listas.iter().filter(|(_, _, f)| f.es(fuente)).map(|(m, _, _)| m.clone()).collect();
             let antes = l.faltan.len();
             l.faltan.retain(|(m, _)| !suyos.contains(m));
             esperado |= l.faltan.len() != antes;
@@ -713,7 +754,7 @@ impl App {
                 && !suyos.is_empty()
             {
                 // Se queda el fondo que había.
-                eprintln!("papples: {}: {e}", p.pedido.ruta.display());
+                eprintln!("papples: {}: {e}", fuente.ruta().display());
                 l.listas.retain(|(m, _, _)| !suyos.contains(m));
             }
         }
@@ -723,8 +764,9 @@ impl App {
     /// Un vídeo que nadie ve (pantalla bloqueada, juego en pantalla completa, monitor apagado) no se decodifica.
     fn revisar_pausas(&mut self) {
         for p in self.peliculas.iter().filter_map(Weak::upgrade) {
-            let suya = |c: &&Capa| c.fondos.todos().chain(c.despues.as_ref().map(|d| &d.0)).any(|f| f.es(&p));
-            let en_lote = self.lotes.iter().any(|l| l.listas.iter().any(|(_, _, f)| f.es(&p)));
+            let fuente = Fuente::Video(p.clone());
+            let suya = |c: &&Capa| c.fondos.todos().chain(c.despues.as_ref().map(|d| &d.0)).any(|f| f.es(&fuente));
+            let en_lote = self.lotes.iter().any(|l| l.listas.iter().any(|(_, _, f)| f.es(&fuente)));
             let visible = en_lote || self.capas.iter().filter(suya).any(|c| !self.tapados.contains(&c.nombre) && c.esperando.is_none_or(|t| t.elapsed() < TAPADO));
             p.video.borrow().pausar(self.pausa || self.bloqueada || !visible);
         }
@@ -782,10 +824,10 @@ impl App {
             Some(Nivel { textura: f.textura()?, corte: corte(medida, f.medida(), sitio), paso, avance, origen })
         };
         let base = c.fondos.base.as_ref().and_then(|f| nivel(f, Paso::Fundido, 1.0, (0.5, 0.5)));
-        let negro = Nivel { textura: self.negro.id, corte: (1.0, 0.0), paso: Paso::Fundido, avance: 1.0, origen: (0.5, 0.5) };
+        let negro = nivel(&Fuente::Imagen(self.negro.clone()), Paso::Fundido, 1.0, (0.5, 0.5));
         let entran = c.fondos.entran.iter().filter_map(|e| nivel(&e.fondo, e.cambio.paso, curva(e.va().min(1.0)), e.origen));
         let cuadro = Cuadro {
-            niveles: std::iter::once(base.unwrap_or(negro)).chain(entran).collect(),
+            niveles: base.or(negro).into_iter().chain(entran).collect(),
             efecto: c.efecto.valor(),
             desenfoque: self.ajustes.desenfoque as f32 / 100.0,
             sombra: self.ajustes.sombra as f32 / 100.0,

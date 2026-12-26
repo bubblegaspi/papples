@@ -392,7 +392,7 @@ impl Gl {
     pub fn textura(&self, pixeles: &[u8], ancho: u32, alto: u32) -> Textura {
         assert_eq!(pixeles.len(), ancho as usize * alto as usize * 4);
         // SAFETY: contexto activo y medidas comprobadas.
-        Textura { gl: self.gl.clone(), id: unsafe { self.nueva(ancho, alto, Some(pixeles)) }, medida: (ancho, alto) }
+        Textura { gl: self.gl.clone(), id: unsafe { self.nueva(ancho, alto, Some(pixeles)) } }
     }
 
     /// # Safety
@@ -422,7 +422,6 @@ impl Gl {
 pub struct Textura {
     gl: Arc<glow::Context>,
     pub id: glow::Texture,
-    pub medida: (u32, u32),
 }
 
 impl Drop for Textura {

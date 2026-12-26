@@ -34,13 +34,13 @@ fn recorte((w, h): (u32, u32), (ancho, alto): (u32, u32), foco: (f32, f32)) -> (
 pub fn abrir(ruta: &Path, ancho: u32, alto: u32, foco: (f32, f32)) -> Result<RgbaImage, String> {
     let mut lector = image::ImageReader::open(ruta)
         .and_then(|l| l.with_guessed_format())
-        .map_err(|e| format!("{}: {e}", ruta.display()))?;
+        .map_err(|e| e.to_string())?;
     lector.no_limits();
     let mut original = {
         use image::ImageDecoder;
-        let mut d = lector.into_decoder().map_err(|e| format!("{}: {e}", ruta.display()))?;
+        let mut d = lector.into_decoder().map_err(|e| e.to_string())?;
         let giro = d.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-        let mut i = image::DynamicImage::from_decoder(d).map_err(|e| format!("{}: {e}", ruta.display()))?;
+        let mut i = image::DynamicImage::from_decoder(d).map_err(|e| e.to_string())?;
         i.apply_orientation(giro);
         i
     };
