@@ -31,6 +31,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use papples::video::{Encargo, Video};
 use wayland_client::globals::registry_queue_init;
@@ -47,6 +48,8 @@ const PACIENCIA: Duration = Duration::from_secs(3);
 /// mientras el fondo se mueve se mira además en cada cuadro, justo antes de dibujarlo.
 const CURSOR_QUIETO: Duration = Duration::from_millis(50);
 const CURSOR_MOVIDO: Duration = Duration::from_millis(8);
+/// Lo que se espera a que un ajuste deje de cambiar antes de volver a preparar los fondos con el margen nuevo.
+const ASENTADO: Duration = Duration::from_millis(150);
 /// Sin moverse este tiempo, el cursor está parado.
 const PARADO: Duration = Duration::from_millis(150);
 /// Cuántas transiciones pueden ir a la vez en un monitor: cada una guarda su fondo en la tarjeta gráfica.
@@ -66,6 +69,8 @@ struct Foto {
     medida: (u32, u32),
     version: Version,
     textura: RefCell<Option<Textura>>,
+    /// Mientras exista, alguien la quiere.
+    _vale: Arc<()>,
 }
 
 /// Fecha y tamaño del archivo: con el mismo nombre puede haber después otra imagen.
@@ -397,6 +402,8 @@ struct App {
     tapados: Vec<String>,
     /// Si lo que se sabe de Hyprland está al día. Cuando nada depende de ello, no se le pregunta.
     al_dia: bool,
+    /// Cuándo hay que volver a preparar los fondos, porque cambió cuánto les tiene que sobrar.
+    rehacer: Option<Instant>,
     rastro: Rastro,
     /// Si ya hay un reloj mirando el cursor.
     vigilado: bool,
@@ -447,6 +454,7 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
         medida: (1, 1),
         version: None,
         textura: RefCell::new(Some(gl.textura(&[0, 0, 0, 255], 1, 1))),
+        _vale: Arc::default(),
     });
     let (pedidos, pases) = orden::recordados();
     let mut app = App {
@@ -471,6 +479,7 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
         bloqueada: false,
         tapados: Vec::new(),
         al_dia: false,
+        rehacer: None,
         rastro: Rastro::default(),
         vigilado: false,
         bucle: bucle.clone(),
@@ -645,7 +654,14 @@ impl App {
                 self.vigilar_cursor();
                 let margen = |a: &Ajustes| (a.deslizar, a.en_vertical, a.raton);
                 if margen(&antes) != margen(&self.ajustes) {
-                    self.estrenar_pedidos(&[TODOS.into()], None, None);
+                    self.rehacer = Some(Instant::now() + ASENTADO);
+                    // Con un deslizador llegan muchos seguidos: solo cuenta el último.
+                    let _ = self.bucle.insert_source(Timer::from_duration(ASENTADO), |_, _, app: &mut App| {
+                        if app.rehacer.take_if(|t| *t <= Instant::now()).is_some() {
+                            app.estrenar_pedidos(&[TODOS.into()], None, None);
+                        }
+                        TimeoutAction::Drop
+                    });
                 }
                 self.redibujar();
             }
@@ -791,12 +807,15 @@ impl App {
         if let Some(f) = self.la_foto(pedido, medida, version) {
             return f;
         }
-        let (enviar, suyo) = (self.llegadas.clone(), pedido.clone());
+        let vale = Arc::new(());
+        let (enviar, suyo, la_quieren) = (self.llegadas.clone(), pedido.clone(), Arc::downgrade(&vale));
         std::thread::spawn(move || {
-            let imagen = imagen::abrir(&suyo.ruta, medida.0, medida.1, suyo.foco);
-            let _ = enviar.send(Llegada::Imagen { pedido: suyo, medida, version, imagen });
+            let hace_falta = || la_quieren.strong_count() > 0;
+            if let Some(imagen) = imagen::abrir_por_turno(&suyo.ruta, medida.0, medida.1, suyo.foco, hace_falta) {
+                let _ = enviar.send(Llegada::Imagen { pedido: suyo, medida, version, imagen });
+            }
         });
-        let f = Rc::new(Foto { pedido: pedido.clone(), medida, version, textura: RefCell::new(None) });
+        let f = Rc::new(Foto { pedido: pedido.clone(), medida, version, textura: RefCell::new(None), _vale: vale });
         self.fotos.push(Rc::downgrade(&f));
         f
     }

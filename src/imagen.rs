@@ -5,6 +5,7 @@ use image::RgbaImage;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::imageops;
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
 use std::time::UNIX_EPOCH;
 
 const GUARDADOS: usize = 60;
@@ -28,6 +29,32 @@ fn recorte((w, h): (u32, u32), (ancho, alto): (u32, u32), foco: (f32, f32)) -> (
     let (rw, rh) = ((ancho * k).round().clamp(1.0, w), (alto * k).round().clamp(1.0, h));
     let sitio = |libre: f64, f: f32| (libre * f.clamp(0.0, 1.0) as f64).round() as u32;
     (sitio(w - rw, foco.0), sitio(h - rh, foco.1), rw as u32, rh as u32)
+}
+
+/// Abrir una imagen grande llega a ocupar cientos de megas: solo se abren dos a la vez, y las demás esperan.
+static LIBRES: (Mutex<u32>, Condvar) = (Mutex::new(2), Condvar::new());
+
+struct Turno;
+
+impl Turno {
+    fn esperar() -> Self {
+        let libres = LIBRES.0.lock().unwrap_or_else(|e| e.into_inner());
+        *LIBRES.1.wait_while(libres, |n| *n == 0).unwrap_or_else(|e| e.into_inner()) -= 1;
+        Self
+    }
+}
+
+impl Drop for Turno {
+    fn drop(&mut self) {
+        *LIBRES.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        LIBRES.1.notify_one();
+    }
+}
+
+/// Como `abrir`, cuando le toque. Nada si para entonces ya no hace falta.
+pub fn abrir_por_turno(ruta: &Path, ancho: u32, alto: u32, foco: (f32, f32), hace_falta: impl Fn() -> bool) -> Option<Result<RgbaImage, String>> {
+    let _turno = Turno::esperar();
+    hace_falta().then(|| abrir(ruta, ancho, alto, foco))
 }
 
 /// Cubre toda la medida, recortando lo que sobre.
