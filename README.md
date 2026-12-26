@@ -48,6 +48,8 @@ que iba sigue hasta acabar y la nueva empieza encima.
 Un monitor que se conecta sin tener nada pedido toma el fondo de `all` o, si no hay, el de otro. Los nombres de los monitores
 salen en `papples status`.
 
+Si un archivo no se puede abrir, `papples set` avisa y se queda el fondo que había; el motivo sale también en `papples status`.
+
 Para tener un fondo al entrar basta con que el compositor ejecute `papples set …` al empezar.
 
 ## Efectos

@@ -211,7 +211,13 @@ fn configurar(resto: &[String]) -> ExitCode {
 
 fn responder(r: Result<Value, String>) -> ExitCode {
     match r {
-        Ok(v) if v["ok"] == true => ExitCode::SUCCESS,
+        Ok(v) if v["ok"] == true => {
+            // Es un aviso y no un fallo: papples sigue en marcha, y con el fondo que hubiera.
+            for que in v["failed"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                eprintln!("papples: {}: {que}", t("no se pudo poner", "could not be shown"));
+            }
+            ExitCode::SUCCESS
+        }
         Ok(v) => {
             eprintln!("papples: {}", v["error"].as_str().unwrap_or(t("respuesta desconocida", "unknown answer")));
             ExitCode::FAILURE

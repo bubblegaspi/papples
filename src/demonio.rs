@@ -28,7 +28,7 @@ use smithay_client_toolkit::shell::wlr_layer::{
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -41,6 +41,8 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 /// Con un cuadro listo y sin que el monitor lo pida durante este tiempo, nadie está viendo el fondo.
 const TAPADO: Duration = Duration::from_millis(700);
 const REVISION: Duration = Duration::from_millis(500);
+/// Lo más que se hace esperar a quien pone un fondo; `papples` se cansa a los 5 segundos.
+const PACIENCIA: Duration = Duration::from_secs(3);
 /// Cuántas transiciones pueden ir a la vez en un monitor: cada una guarda su fondo en la tarjeta gráfica.
 const A_LA_VEZ: usize = 10;
 
@@ -208,6 +210,8 @@ struct Capa {
     medida: (u32, u32),
     lienzo: Option<Lienzo>,
     ruta: Option<PathBuf>,
+    /// Por qué no se pudo poner lo último que se pidió.
+    fallo: Option<String>,
     fondos: Pila<Fuente>,
     /// El sitio del escritorio que se ve, de 0 a 1, y cuánto se notan el desenfoque y la sombra.
     sitio: Suave,
@@ -218,8 +222,42 @@ struct Capa {
     sucia: bool,
 }
 
+/// Quien pidió unos fondos, que espera a saber si se pudieron abrir. Se le contesta al soltarlo: cuando ya no
+/// queda ningún lote suyo, o al cabo de `PACIENCIA`.
+struct Espera {
+    conexion: RefCell<Option<UnixStream>>,
+    desde: Instant,
+    fallos: RefCell<Vec<String>>,
+}
+
+impl Espera {
+    fn fallo(&self, que: String) {
+        let mut fallos = self.fallos.borrow_mut();
+        if !fallos.contains(&que) {
+            fallos.push(que);
+        }
+    }
+
+    fn contestar(&self) {
+        if let Some(c) = self.conexion.borrow_mut().take() {
+            responder(c, &serde_json::json!({ "ok": true, "failed": *self.fallos.borrow() }));
+        }
+    }
+}
+
+impl Drop for Espera {
+    fn drop(&mut self) {
+        self.contestar();
+    }
+}
+
+fn responder(mut conexion: UnixStream, que: &serde_json::Value) {
+    let _ = conexion.write_all(que.to_string().as_bytes());
+}
+
 /// Los fondos de una orden, hasta que estén todos.
 struct Lote {
+    espera: Option<Rc<Espera>>,
     cambio: Option<Cambio>,
     faltan: Vec<(String, PathBuf)>,
     listas: Vec<(String, PathBuf, Fuente)>,
@@ -250,6 +288,9 @@ struct App {
     peliculas: Vec<Weak<Pelicula>>,
     fotos: Vec<Weak<Foto>>,
     lotes: Vec<Lote>,
+    esperas: Vec<Weak<Espera>>,
+    /// Quien puso los primeros fondos, antes de que hubiera monitores: se preparan al aparecer estos.
+    estreno: Option<Rc<Espera>>,
     /// Lo que se pidió para cada monitor, también para los que ahora no están.
     pedidos: BTreeMap<String, Pedido>,
     pases: BTreeMap<String, Pase>,
@@ -318,6 +359,8 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
         peliculas: Vec::new(),
         fotos: Vec::new(),
         lotes: Vec::new(),
+        esperas: Vec::new(),
+        estreno: None,
         pedidos,
         pases,
         ajustes: Ajustes::leer(),
@@ -341,8 +384,8 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
     bucle.insert_source(fuente_ping, |_, _, app: &mut App| app.atender_videos()).map_err(|e| error(&e))?;
     bucle
         .insert_source(Generic::new(escucha, Interest::READ, Mode::Level), |_, escucha, app: &mut App| {
-            while let Ok((mut conexion, _)) = escucha.accept() {
-                app.conversar(&mut conexion);
+            while let Ok((conexion, _)) = escucha.accept() {
+                app.conversar(conexion);
             }
             Ok(PostAction::Continue)
         })
@@ -353,6 +396,7 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
             app.bloqueada = app.peliculas.iter().any(|p| p.strong_count() > 0) && hypr::bloqueada();
             app.revisar_pausas();
             app.revisar_pases();
+            app.revisar_esperas();
             TimeoutAction::ToDuration(REVISION)
         })
         .map_err(|e| error(&e))?;
@@ -380,23 +424,47 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
 impl App {
     // ---- órdenes
 
-    fn conversar(&mut self, conexion: &mut std::os::unix::net::UnixStream) {
+    fn conversar(&mut self, conexion: UnixStream) {
         // Quien escribe es `papples`, que manda todo de una vez; el límite es por si se conecta otra cosa.
         let _ = conexion.set_nonblocking(false);
         let _ = conexion.set_read_timeout(Some(Duration::from_millis(200)));
         let _ = conexion.set_write_timeout(Some(Duration::from_millis(200)));
         let mut texto = String::new();
-        if conexion.take(64 * 1024).read_to_string(&mut texto).is_err() {
+        if (&conexion).take(64 * 1024).read_to_string(&mut texto).is_err() {
             return;
         }
         let respuesta = match Orden::de_texto(&texto) {
-            Ok(o) => self.obedecer(o),
+            Ok(o @ (Orden::Poner { .. } | Orden::Pase { .. } | Orden::Siguiente(_))) => {
+                let espera = Rc::new(Espera { conexion: RefCell::new(None), desde: Instant::now(), fallos: RefCell::default() });
+                let r = self.obedecer(o, Some(&espera));
+                if r["ok"] == true {
+                    *espera.conexion.borrow_mut() = Some(conexion);
+                    self.esperas.push(Rc::downgrade(&espera));
+                    if self.capas.iter().all(|c| c.medida.0 == 0) {
+                        self.estreno = Some(espera);
+                    }
+                    return;
+                }
+                r
+            }
+            Ok(o) => self.obedecer(o, None),
             Err(e) => serde_json::json!({ "ok": false, "error": e }),
         };
-        let _ = conexion.write_all(respuesta.to_string().as_bytes());
+        responder(conexion, &respuesta);
     }
 
-    fn obedecer(&mut self, orden: Orden) -> serde_json::Value {
+    fn revisar_esperas(&mut self) {
+        self.esperas.retain(|e| match e.upgrade() {
+            Some(e) if e.desde.elapsed() >= PACIENCIA => {
+                e.contestar();
+                false
+            }
+            e => e.is_some(),
+        });
+        self.estreno.take_if(|e| e.desde.elapsed() >= PACIENCIA);
+    }
+
+    fn obedecer(&mut self, orden: Orden, espera: Option<&Rc<Espera>>) -> serde_json::Value {
         match orden {
             Orden::Poner { fondos, paso, dura } => {
                 let nombres: Vec<String> = fondos.iter().map(|(m, _)| m.clone()).collect();
@@ -408,7 +476,7 @@ impl App {
                     self.pases.remove(&m);
                     self.pedidos.insert(m, p);
                 }
-                self.estrenar_pedidos(&nombres, paso.map(|paso| Cambio { paso, dura }));
+                self.estrenar_pedidos(&nombres, paso.map(|paso| Cambio { paso, dura }), espera);
             }
             Orden::Pase { monitor, mut pase, queda } => {
                 if crate::pase::listar(&pase.carpeta).is_empty() {
@@ -435,7 +503,7 @@ impl App {
                     // Lo que se estuviera poniendo termina de ponerse.
                     orden::recordar(&self.pedidos, &self.pases);
                 } else {
-                    self.estrenar_pedidos(&[monitor], cambio);
+                    self.estrenar_pedidos(&[monitor], cambio, espera);
                 }
             }
             Orden::PararPase(monitor) => {
@@ -458,14 +526,14 @@ impl App {
                     return serde_json::json!({ "ok": false, "error": t("no hay ningún pase de fondos", "there is no slideshow") });
                 }
                 for m in cuales {
-                    self.avanzar(&m, monitor.as_deref().filter(|x| *x != TODOS));
+                    self.avanzar(&m, monitor.as_deref().filter(|x| *x != TODOS), espera);
                 }
             }
             Orden::Ajustes => {
                 let antes = std::mem::replace(&mut self.ajustes, Ajustes::leer());
                 self.mirar_escritorios();
                 if antes.deslizar != self.ajustes.deslizar {
-                    self.estrenar_pedidos(&[TODOS.into()], None);
+                    self.estrenar_pedidos(&[TODOS.into()], None, None);
                 }
                 self.redibujar();
             }
@@ -498,7 +566,7 @@ impl App {
             .capas
             .iter()
             .map(|c| {
-                let mut v = serde_json::json!({ "path": c.ruta, "size": [c.medida.0, c.medida.1], "changing": !c.fondos.entran.is_empty() });
+                let mut v = serde_json::json!({ "path": c.ruta, "size": [c.medida.0, c.medida.1], "changing": !c.fondos.entran.is_empty(), "error": c.fallo });
                 if let Some(Fuente::Video(p)) = c.fondos.actual() {
                     let video = p.video.borrow();
                     let d = video.datos();
@@ -542,7 +610,7 @@ impl App {
     }
 
     /// Recuerda lo pedido y lo pone donde cambie: en los monitores nombrados y en los que aún no tengan nada.
-    fn estrenar_pedidos(&mut self, nombres: &[String], cambio: Option<Cambio>) {
+    fn estrenar_pedidos(&mut self, nombres: &[String], cambio: Option<Cambio>, espera: Option<&Rc<Espera>>) {
         orden::recordar(&self.pedidos, &self.pases);
         let todos = nombres.iter().any(|m| m == TODOS);
         let cuales: Vec<String> = (self.capas.iter())
@@ -550,11 +618,11 @@ impl App {
             .map(|c| c.nombre.clone())
             .collect();
         let fondos = cuales.into_iter().filter_map(|m| self.le_toca(&m).map(|p| (m, p))).collect();
-        self.poner(fondos, cambio);
+        self.poner(fondos, cambio, espera);
     }
 
     /// Pasa al siguiente en los monitores de ese pase, o en uno solo.
-    fn avanzar(&mut self, cual: &str, solo: Option<&str>) {
+    fn avanzar(&mut self, cual: &str, solo: Option<&str>, espera: Option<&Rc<Espera>>) {
         let suyos: Vec<String> = (self.capas.iter())
             .map(|c| &c.nombre)
             .filter(|n| if cual == TODOS { !self.pases.contains_key(*n) && !self.pedidos.contains_key(*n) } else { *n == cual })
@@ -567,23 +635,23 @@ impl App {
         p.proximo = Instant::now() + p.cada;
         let cambio = Paso::de_nombre(&p.paso).map(|paso| Cambio { paso, dura: p.dura });
         let fondos = suyos.into_iter().filter_map(|m| p.siguiente(&m).map(|ruta| (m, Pedido { ruta, foco: (0.5, 0.5) }))).collect();
-        self.poner(fondos, cambio);
+        self.poner(fondos, cambio, espera);
     }
 
     fn revisar_pases(&mut self) {
         let ahora = Instant::now();
         for m in self.pases.iter().filter(|(_, p)| p.proximo <= ahora).map(|(m, _)| m.clone()).collect::<Vec<_>>() {
-            self.avanzar(&m, None);
+            self.avanzar(&m, None, None);
         }
     }
 
-    fn poner(&mut self, fondos: Vec<(String, Pedido)>, cambio: Option<Cambio>) {
+    fn poner(&mut self, fondos: Vec<(String, Pedido)>, cambio: Option<Cambio>, espera: Option<&Rc<Espera>>) {
         if cambio.is_none() {
             // Lo que estuviera a medias para estos monitores ya no hace falta. Con transición, se ve pasar.
             let suyos: Vec<String> = fondos.iter().map(|(m, _)| m.clone()).collect();
             self.lotes.iter_mut().for_each(|l| l.olvidar(&suyos));
         }
-        let mut lote = Lote { cambio, faltan: Vec::new(), listas: Vec::new() };
+        let mut lote = Lote { espera: espera.cloned(), cambio, faltan: Vec::new(), listas: Vec::new() };
         for (monitor, pedido) in fondos {
             // Un monitor que no está o aún no tiene medida toma su fondo al aparecer, con `le_toca`.
             let Some(c) = self.capas.iter().find(|c| c.nombre == monitor && c.medida.0 > 0) else { continue };
@@ -598,7 +666,7 @@ impl App {
                     }
                     lote.listas.push((monitor, ruta, fuente));
                 }
-                Err(e) => eprintln!("papples: {}: {e}", ruta.display()),
+                Err(e) => no_se_pudo(&mut self.capas, &[monitor], &lote.espera, &ruta, &e),
             }
         }
         self.lotes.push(lote);
@@ -707,6 +775,7 @@ impl App {
             for (monitor, ruta, fuente) in lote.listas {
                 if let Some(c) = self.capas.iter_mut().find(|c| c.nombre == monitor) {
                     c.ruta = Some(ruta);
+                    c.fallo = None;
                     c.despues = None;
                     c.fondos.poner(fuente, lote.cambio, origen(&self.salidas, &c.salida, cursor));
                 }
@@ -754,7 +823,7 @@ impl App {
                 && !suyos.is_empty()
             {
                 // Se queda el fondo que había.
-                eprintln!("papples: {}: {e}", fuente.ruta().display());
+                no_se_pudo(&mut self.capas, &suyos, &l.espera, fuente.ruta(), e);
                 l.listas.retain(|(m, _, _)| !suyos.contains(m));
             }
         }
@@ -843,6 +912,18 @@ impl App {
     }
 }
 
+/// Lo apunta en esos monitores y se lo dice a quien lo pidió, si sigue esperando.
+fn no_se_pudo(capas: &mut [Capa], monitores: &[String], espera: &Option<Rc<Espera>>, ruta: &Path, porque: &str) {
+    let que = format!("{}: {porque}", ruta.display());
+    eprintln!("papples: {que}");
+    for c in capas.iter_mut().filter(|c| monitores.contains(&c.nombre)) {
+        c.fallo = Some(que.clone());
+    }
+    if let Some(e) = espera {
+        e.fallo(que);
+    }
+}
+
 /// cubic-bezier(.22, 1, .36, 1): sale rápido y frena, como el resto del escritorio.
 fn curva(x: f32) -> f32 {
     let b = |t: f32, a: f32, c: f32| 3.0 * (1.0 - t).powi(2) * t * a + 3.0 * (1.0 - t) * t * t * c + t * t * t;
@@ -925,7 +1006,11 @@ impl App {
         self.dibujar(i); // estirado, mientras llega el de la medida nueva
         let nombre = self.capas[i].nombre.clone();
         if let Some(p) = self.le_toca(&nombre) {
-            self.poner(vec![(nombre, p)], None);
+            let espera = self.estreno.clone();
+            self.poner(vec![(nombre, p)], None, espera.as_ref());
+        }
+        if self.capas.iter().all(|c| c.medida.0 > 0) {
+            self.estreno = None;
         }
         self.mirar_escritorios();
     }
@@ -988,6 +1073,7 @@ impl OutputHandler for App {
             medida: (0, 0),
             lienzo: None,
             ruta: None,
+            fallo: None,
             fondos: Pila { base: None, entran: Vec::new() },
             sitio: Suave::en(0.5, 0.6),
             efecto: Suave::en(0.0, 0.35),
