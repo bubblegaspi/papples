@@ -62,10 +62,15 @@ Todos vienen apagados. Se cambian con `papples config <opción> <valor>`, se apl
 |---|---|---|
 | `blur` | 0 a 100 | desenfoca el fondo mientras haya ventanas abiertas en ese monitor |
 | `dim` | 0 a 100 | lo oscurece mientras haya ventanas abiertas |
-| `parallax` | 0 a 20 | lo desliza al cambiar de escritorio, en porcentaje del ancho |
+| `parallax` | 0 a 20 | lo desliza al cambiar de escritorio, en porcentaje del monitor |
+| `parallax-direction` | `horizontal`, `vertical` | hacia dónde lo desliza |
+| `parallax-duration` | 0.2 a 3 | cuántos segundos tarda en llegar (0.8) |
 | `grow-from` | `center`, `cursor` | de dónde salen `grow`, `outer`, `ripple`, `ink`, `hex` y `clock` |
 
-Los cuatro necesitan Hyprland; en otro compositor no hacen nada.
+El recorrido de `parallax` se reparte entre los escritorios que la configuración de Hyprland pone en cada monitor
+(`workspace_rule` con `monitor`) o, si no pone ninguno, entre diez.
+
+Todos necesitan Hyprland; en otro compositor no hacen nada.
 
 ## Idioma
 

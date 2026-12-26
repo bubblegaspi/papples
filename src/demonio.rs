@@ -146,6 +146,54 @@ impl Suave {
     }
 }
 
+/// Un número atado a su destino con un muelle que no rebota: arranca y frena poco a poco y, si el destino cambia
+/// a medio camino, sigue con la velocidad que llevaba.
+#[derive(Clone, Copy)]
+struct Muelle {
+    hasta: f32,
+    /// Lo que falta es `(aparte + empuje * t) * exp(-fuerza * t)`.
+    aparte: f32,
+    empuje: f32,
+    fuerza: f32,
+    inicio: Instant,
+}
+
+impl Muelle {
+    fn en(x: f32) -> Self {
+        Self { hasta: x, aparte: 0.0, empuje: 0.0, fuerza: 1.0, inicio: Instant::now() }
+    }
+
+    /// Dónde está y a qué velocidad va, pasados `t` segundos.
+    fn a_los(&self, t: f32) -> (f32, f32) {
+        let (queda, baja) = (self.aparte + self.empuje * t, (-self.fuerza * t).exp());
+        (self.hasta + queda * baja, (self.empuje - self.fuerza * queda) * baja)
+    }
+
+    fn valor(&self) -> f32 {
+        if self.quieto() { self.hasta } else { self.a_los(self.inicio.elapsed().as_secs_f32()).0 }
+    }
+
+    /// Devuelve si hay algo que mover. A los `dura` segundos solo falta el 1 %.
+    fn ir(&mut self, x: f32, dura: f32) -> bool {
+        if x == self.hasta {
+            return false;
+        }
+        let (donde, velocidad) = if self.quieto() { (self.hasta, 0.0) } else { self.a_los(self.inicio.elapsed().as_secs_f32()) };
+        self.salir(donde, velocidad, x, dura);
+        true
+    }
+
+    fn salir(&mut self, donde: f32, velocidad: f32, x: f32, dura: f32) {
+        let fuerza = 6.64 / dura;
+        let aparte = donde - x;
+        *self = Self { hasta: x, aparte, empuje: velocidad + fuerza * aparte, fuerza, inicio: Instant::now() };
+    }
+
+    fn quieto(&self) -> bool {
+        self.aparte == 0.0 && self.empuje == 0.0 || self.inicio.elapsed().as_secs_f32() * self.fuerza >= 10.0
+    }
+}
+
 /// Un fondo que está apareciendo sobre los anteriores.
 struct Entrada<F> {
     fondo: F,
@@ -214,7 +262,7 @@ struct Capa {
     fallo: Option<String>,
     fondos: Pila<Fuente>,
     /// El sitio del escritorio que se ve, de 0 a 1, y cuánto se notan el desenfoque y la sombra.
-    sitio: Suave,
+    sitio: Muelle,
     efecto: Suave,
     /// Lo que se pone cuando acabe lo que haya, y de dónde sale.
     despues: Option<(Fuente, Cambio, (f32, f32))>,
@@ -538,7 +586,7 @@ impl App {
             Orden::Ajustes => {
                 let antes = std::mem::replace(&mut self.ajustes, Ajustes::leer());
                 self.mirar_escritorios();
-                if antes.deslizar != self.ajustes.deslizar {
+                if (antes.deslizar, antes.en_vertical) != (self.ajustes.deslizar, self.ajustes.en_vertical) {
                     self.estrenar_pedidos(&[TODOS.into()], None, None);
                 }
                 self.redibujar();
@@ -662,7 +710,9 @@ impl App {
             // Un monitor que no está o aún no tiene medida toma su fondo al aparecer, con `le_toca`.
             let Some(c) = self.capas.iter().find(|c| c.nombre == monitor && c.medida.0 > 0) else { continue };
             // Para deslizarse hace falta que sobre fondo a los lados.
-            let medida = (c.medida.0 + c.medida.0 * self.ajustes.deslizar / 100, c.medida.1);
+            let (ancho, alto) = c.medida;
+            let sobra = |x: u32| x + x * self.ajustes.deslizar / 100;
+            let medida = if self.ajustes.en_vertical { (ancho, sobra(alto)) } else { (sobra(ancho), alto) };
             let ruta = pedido.ruta.clone();
             let fuente = if imagen::es_video(&ruta) { self.pelicula(&pedido, medida).map(Fuente::Video) } else { Ok(Fuente::Imagen(self.foto(&pedido, medida))) };
             match fuente {
@@ -867,8 +917,15 @@ impl App {
         for i in 0..self.capas.len() {
             let c = &mut self.capas[i];
             let Some(v) = vistas.get(&c.nombre) else { continue };
-            // Los dos, sin cortar en el primero. Si no se desliza, cambiar de sitio no se nota.
-            if (c.sitio.ir(v.sitio) && self.ajustes.deslizar > 0) | c.efecto.ir((efectos && v.ventanas) as u8 as f32) {
+            let mueve = match v.sitio {
+                Some(x) if self.ajustes.deslizar > 0 && c.fondos.actual().is_some() => c.sitio.ir(x, self.ajustes.dura_deslizar),
+                Some(x) => {
+                    c.sitio = Muelle::en(x);
+                    false
+                }
+                None => false,
+            };
+            if mueve | c.efecto.ir((efectos && v.ventanas) as u8 as f32) {
                 self.dibujar(i);
             }
         }
@@ -953,10 +1010,15 @@ fn curva(x: f32) -> f32 {
     b((menor + mayor) / 2.0, 1.0, 1.0)
 }
 
-/// La franja de una textura que se ve, a lo ancho: cuánto y desde dónde. Solo sobra algo si es más ancha que el monitor.
-fn corte(monitor: (u32, u32), textura: (u32, u32), sitio: f32) -> (f32, f32) {
-    let cabe = (monitor.0 as f32 * textura.1 as f32 / (monitor.1 as f32 * textura.0 as f32)).min(1.0);
-    if textura.0 <= 1 { (1.0, 0.0) } else { (cabe, (1.0 - cabe) * sitio) }
+/// La parte de una textura que se ve: cuánto a lo ancho y a lo alto, y desde dónde. Sobra por donde sea más larga que
+/// el monitor.
+fn corte(monitor: (u32, u32), textura: (u32, u32), sitio: f32) -> [f32; 4] {
+    if textura.0 <= 1 {
+        return [1.0, 1.0, 0.0, 0.0];
+    }
+    let forma = (monitor.0 as f32 * textura.1 as f32) / (monitor.1 as f32 * textura.0 as f32);
+    let (ancho, alto, sitio) = (forma.min(1.0), (1.0 / forma).min(1.0), sitio.clamp(0.0, 1.0));
+    [ancho, alto, (1.0 - ancho) * sitio, (1.0 - alto) * sitio]
 }
 
 /// Dónde cae el cursor en un monitor, de 0 a 1. En los demás, el borde que le quede más cerca.
@@ -1093,7 +1155,7 @@ impl OutputHandler for App {
             ruta: None,
             fallo: None,
             fondos: Pila { base: None, entran: Vec::new() },
-            sitio: Suave::en(0.5, 0.6),
+            sitio: Muelle::en(0.5),
             efecto: Suave::en(0.0, 0.35),
             despues: None,
             esperando: None,
@@ -1139,11 +1201,28 @@ mod pruebas {
 
     #[test]
     fn solo_se_desliza_lo_que_sobra() {
-        assert_eq!(corte((1920, 1080), (1920, 1080), 1.0), (1.0, 0.0));
-        assert_eq!(corte((1920, 1080), (1, 1), 1.0), (1.0, 0.0));
-        let (cabe, desde) = corte((1000, 500), (1250, 500), 1.0);
-        assert!((cabe - 0.8).abs() < 1e-6 && (desde - 0.2).abs() < 1e-6);
-        assert_eq!(corte((1080, 1920), (1000, 1920), 0.3), (1.0, 0.0));
+        assert_eq!(corte((1920, 1080), (1920, 1080), 1.0), [1.0, 1.0, 0.0, 0.0]);
+        assert_eq!(corte((1920, 1080), (1, 1), 1.0), [1.0, 1.0, 0.0, 0.0]);
+        let casi = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5);
+        assert!(casi(corte((1000, 500), (1250, 500), 1.0), [0.8, 1.0, 0.2, 0.0]));
+        assert!(casi(corte((1000, 500), (1000, 625), 0.5), [1.0, 0.8, 0.0, 0.1]));
+        // Aunque el muelle se pasara un poco, no se sale de la imagen.
+        assert!(casi(corte((1000, 500), (1250, 500), 1.1), [0.8, 1.0, 0.2, 0.0]));
+    }
+
+    #[test]
+    fn el_muelle_no_da_tirones() {
+        let mut m = Muelle::en(0.0);
+        m.salir(0.0, 0.0, 1.0, 0.8);
+        let puntos: Vec<f32> = (0..=80).map(|i| m.a_los(i as f32 / 100.0).0).collect();
+        assert!(puntos.windows(2).all(|p| p[1] >= p[0]) && puntos[1] < 0.01 && (puntos[80] - 0.99).abs() < 0.002);
+        // Cambiar de idea a medio camino no cambia ni el lugar ni la velocidad de ese instante.
+        let (donde, velocidad) = m.a_los(0.2);
+        let mut otro = m;
+        otro.salir(donde, velocidad, 0.0, 0.8);
+        let (d, v) = otro.a_los(0.0);
+        assert!((d - donde).abs() < 1e-4 && (v - velocidad).abs() < 1e-3 && velocidad > 0.5);
+        assert!(otro.a_los(2.0).0.abs() < 1e-3);
     }
 
     fn pila(dura: &[f32]) -> Pila<usize> {

@@ -64,13 +64,13 @@ pub struct Vista {
     /// Una ventana a pantalla completa lo tapa todo.
     pub tapado: bool,
     pub ventanas: bool,
-    /// Qué lugar ocupa el escritorio que se ve entre los de ese monitor, de 0 a 1.
-    pub sitio: f32,
+    /// Qué lugar ocupa el escritorio que se ve entre los de ese monitor, de 0 a 1. Uno con nombre no tiene.
+    pub sitio: Option<f32>,
 }
 
 pub fn mirar() -> BTreeMap<String, Vista> {
-    match (preguntar("monitors"), preguntar("clients"), preguntar("workspaces")) {
-        (Some(m), Some(c), Some(e)) => vistas(&m, &c, &e),
+    match (preguntar("monitors"), preguntar("clients"), preguntar("workspacerules")) {
+        (Some(m), Some(c), Some(r)) => vistas(&m, &c, &r),
         _ => BTreeMap::new(),
     }
 }
@@ -81,7 +81,19 @@ pub fn cursor() -> Option<(f32, f32)> {
     Some((v["x"].as_f64()? as f32, v["y"].as_f64()? as f32))
 }
 
-fn vistas(monitores: &Value, ventanas: &Value, escritorios: &Value) -> BTreeMap<String, Vista> {
+/// No depende de qué escritorios haya abiertos: si no, el fondo se movería al abrir o cerrar otro.
+/// `suyos` son los que la configuración pone en el monitor, en orden; si no dice nada, van de diez en diez.
+fn sitio(activo: i64, suyos: &[i64]) -> Option<f32> {
+    if activo <= 0 {
+        return None;
+    }
+    Some(match suyos.len() {
+        0 | 1 => ((activo - 1) % 10) as f32 / 9.0,
+        n => suyos.partition_point(|&i| i < activo).min(n - 1) as f32 / (n - 1) as f32,
+    })
+}
+
+fn vistas(monitores: &Value, ventanas: &Value, reglas: &Value) -> BTreeMap<String, Vista> {
     let lista = |v: &Value| v.as_array().cloned().unwrap_or_default();
     // (escritorio, si lo tapa todo). 1 es maximizada: deja ver la barra y los huecos. 2 y 3 sí lo tapan todo.
     let puestas: Vec<(i64, bool)> = (lista(ventanas).iter())
@@ -93,13 +105,13 @@ fn vistas(monitores: &Value, ventanas: &Value, escritorios: &Value) -> BTreeMap<
             let nombre = m["name"].as_str()?;
             let activo = m["activeWorkspace"]["id"].as_i64();
             let aqui = |i: i64| i != 0 && (activo == Some(i) || m["specialWorkspace"]["id"].as_i64() == Some(i));
-            let mut suyos: Vec<i64> =
-                lista(escritorios).iter().filter(|e| e["monitor"] == nombre).filter_map(|e| e["id"].as_i64()).filter(|&i| i > 0).collect();
+            let mut suyos: Vec<i64> = (lista(reglas).iter())
+                .filter(|r| r["monitor"] == nombre && r["enabled"] != false)
+                .filter_map(|r| r["workspaceString"].as_str()?.parse().ok())
+                .collect();
             suyos.sort_unstable();
-            let sitio = match (suyos.iter().position(|&i| Some(i) == activo), suyos.len()) {
-                (Some(i), n) if n > 1 => i as f32 / (n - 1) as f32,
-                _ => 0.5,
-            };
+            suyos.dedup();
+            let sitio = activo.and_then(|a| sitio(a, &suyos));
             let tapado = puestas.iter().any(|&(i, llena)| llena && aqui(i));
             Some((nombre.to_owned(), Vista { tapado, ventanas: puestas.iter().any(|&(i, _)| aqui(i)), sitio }))
         })
@@ -117,15 +129,15 @@ mod pruebas {
             { "name": "eDP-1", "activeWorkspace": { "id": 1 }, "specialWorkspace": { "id": 0 } },
             { "name": "HDMI-A-1", "activeWorkspace": { "id": 4 }, "specialWorkspace": { "id": 0 } },
         ]);
-        let e = json!([{ "id": 4, "monitor": "HDMI-A-1" }, { "id": 2, "monitor": "HDMI-A-1" }, { "id": 9, "monitor": "HDMI-A-1" },
-            { "id": -98, "monitor": "HDMI-A-1" }, { "id": 1, "monitor": "eDP-1" }]);
+        let r = json!([{ "workspaceString": "4", "monitor": "HDMI-A-1" }, { "workspaceString": "2", "monitor": "HDMI-A-1", "enabled": true },
+            { "workspaceString": "9", "monitor": "HDMI-A-1" }, { "workspaceString": "special:x", "monitor": "HDMI-A-1" }, { "workspaceString": "w[tv1]" }]);
         let v = |f: i64, w: i64| json!({ "fullscreen": f, "workspace": { "id": w }, "mapped": true });
         let ver = |c: Value| {
-            let r = vistas(&m, &c, &e);
+            let r = vistas(&m, &c, &r);
             ["eDP-1", "HDMI-A-1"].map(|n| (r[n].tapado, r[n].ventanas, r[n].sitio))
         };
-        assert_eq!(ver(json!([v(2, 1), v(0, 4)])), [(true, true, 0.5), (false, true, 0.5)]);
-        assert_eq!(ver(json!([v(1, 1), v(2, 7)])), [(false, true, 0.5), (false, false, 0.5)]);
+        assert_eq!(ver(json!([v(2, 1), v(0, 4)])), [(true, true, Some(0.0)), (false, true, Some(0.5))]);
+        assert_eq!(ver(json!([v(1, 1), v(2, 7)])), [(false, true, Some(0.0)), (false, false, Some(0.5))]);
     }
 
     #[test]
@@ -138,8 +150,10 @@ mod pruebas {
 
     #[test]
     fn el_sitio_va_de_un_lado_al_otro() {
-        let e = json!([{ "id": 3, "monitor": "A" }, { "id": 5, "monitor": "A" }, { "id": 8, "monitor": "A" }]);
-        let en = |i: i64| vistas(&json!([{ "name": "A", "activeWorkspace": { "id": i } }]), &json!([]), &e)["A"].sitio;
-        assert_eq!([en(3), en(5), en(8)], [0.0, 0.5, 1.0]);
+        let en = |i: i64| sitio(i, &[3, 5, 8]);
+        assert_eq!([en(3), en(5), en(8)], [0.0, 0.5, 1.0].map(Some));
+        // Uno de otro monitor cae cerca, y uno con nombre no mueve nada.
+        assert_eq!([en(1), en(4), en(30), en(-1337)], [Some(0.0), Some(0.5), Some(1.0), None]);
+        assert_eq!([1, 10, 11, 20].map(|i| sitio(i, &[])), [0.0, 1.0, 0.0, 1.0].map(Some));
     }
 }

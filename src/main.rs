@@ -193,7 +193,7 @@ fn configurar(resto: &[String]) -> ExitCode {
     match resto {
         [] => {
             for n in ajustes::NOMBRES {
-                println!("{:<19} {}", format!("{n} = {}", ajustes.valor(n).unwrap_or_default()), Ajustes::explica(n));
+                println!("{:<31} {}", format!("{n} = {}", ajustes.valor(n).unwrap_or_default()), Ajustes::explica(n));
             }
         }
         [n] => match ajustes.valor(n) {

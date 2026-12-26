@@ -70,8 +70,8 @@ impl Drop for Borroso {
 /// Un fondo, entero o apareciendo sobre los de debajo.
 pub struct Nivel {
     pub textura: glow::Texture,
-    /// Qué franja de la textura se ve, a lo ancho: cuánto y desde dónde.
-    pub corte: (f32, f32),
+    /// Qué parte de la textura se ve: cuánto a lo ancho y a lo alto, y desde dónde.
+    pub corte: [f32; 4],
     pub paso: Paso,
     pub avance: f32,
     /// De dónde salen `grow` y las que se le parecen, de 0 a 1.
@@ -149,7 +149,8 @@ const PIXELES: &str = "#version 300 es
 precision highp float;
 uniform sampler2D fondo, borrosa;
 uniform float avance, aspecto, desenfoque, sombra;
-uniform vec2 origen, corte;
+uniform vec2 origen;
+uniform vec4 corte;
 uniform int paso;
 in vec2 p;
 out vec4 color;
@@ -221,7 +222,7 @@ void main() {
         m = luz = 1.0;
         u = p;
     }
-    vec3 c = texture(fondo, vec2(corte.y + u.x * corte.x, u.y)).rgb * luz;
+    vec3 c = texture(fondo, corte.zw + u * corte.xy).rgb * luz;
     if (desenfoque > 0.0) {
         // El ruido, de menos de un tono, evita que se vean escalones en los degradados.
         float ruido = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
@@ -452,7 +453,7 @@ impl Gl {
                 gl.uniform_1_f32(avance.as_ref(), n.avance);
                 gl.uniform_1_i32(paso.as_ref(), n.paso as i32);
                 gl.uniform_2_f32(origen.as_ref(), n.origen.0, n.origen.1);
-                gl.uniform_2_f32(corte.as_ref(), n.corte.0, n.corte.1);
+                gl.uniform_4_f32_slice(corte.as_ref(), &n.corte);
                 if i == 1 {
                     gl.enable(glow::BLEND);
                 }

@@ -3,19 +3,28 @@
 use crate::idioma::t;
 use std::path::PathBuf;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Ajustes {
     /// Desenfoque con ventanas abiertas, de 0 a 100.
     pub desenfoque: u32,
     /// Cuánto se oscurece con ventanas abiertas, de 0 a 100.
     pub sombra: u32,
-    /// Cuánto se desliza al cambiar de escritorio, en porcentaje del ancho.
+    /// Cuánto se desliza al cambiar de escritorio, en porcentaje del ancho, o del alto si va en vertical.
     pub deslizar: u32,
+    pub en_vertical: bool,
+    /// Los segundos que tarda en llegar.
+    pub dura_deslizar: f32,
     /// `grow`, `outer`, `ripple`, `ink`, `hex` y `clock` salen de donde está el cursor, y no del centro.
     pub desde_cursor: bool,
 }
 
-pub const NOMBRES: [&str; 4] = ["blur", "dim", "parallax", "grow-from"];
+impl Default for Ajustes {
+    fn default() -> Self {
+        Self { desenfoque: 0, sombra: 0, deslizar: 0, en_vertical: false, dura_deslizar: 0.8, desde_cursor: false }
+    }
+}
+
+pub const NOMBRES: [&str; 6] = ["blur", "dim", "parallax", "parallax-direction", "parallax-duration", "grow-from"];
 
 fn archivo() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty()).map(PathBuf::from);
@@ -43,6 +52,17 @@ impl Ajustes {
             "blur" => self.desenfoque = hasta(100)?,
             "dim" => self.sombra = hasta(100)?,
             "parallax" => self.deslizar = hasta(20)?,
+            "parallax-direction" => {
+                self.en_vertical = match valor {
+                    "vertical" => true,
+                    "horizontal" => false,
+                    _ => return Err(format!("{nombre}: {}", t("tiene que ser horizontal o vertical", "must be horizontal or vertical"))),
+                }
+            }
+            "parallax-duration" => match valor.parse::<f32>() {
+                Ok(n) if (0.2..=3.0).contains(&n) => self.dura_deslizar = n,
+                _ => return Err(format!("{nombre}: {}", t("tiene que ser un número entre 0.2 y 3", "must be a number between 0.2 and 3"))),
+            },
             "grow-from" => {
                 self.desde_cursor = match valor {
                     "cursor" => true,
@@ -60,6 +80,8 @@ impl Ajustes {
             "blur" => self.desenfoque.to_string(),
             "dim" => self.sombra.to_string(),
             "parallax" => self.deslizar.to_string(),
+            "parallax-direction" => if self.en_vertical { "vertical" } else { "horizontal" }.into(),
+            "parallax-duration" => self.dura_deslizar.to_string(),
             "grow-from" => if self.desde_cursor { "cursor" } else { "center" }.into(),
             _ => return None,
         })
@@ -70,9 +92,11 @@ impl Ajustes {
             "blur" => t("desenfoque con ventanas abiertas, de 0 a 100", "blur while there are open windows, 0 to 100"),
             "dim" => t("cuánto se oscurece con ventanas abiertas, de 0 a 100", "how much it darkens while there are open windows, 0 to 100"),
             "parallax" => t(
-                "cuánto se desliza al cambiar de escritorio, de 0 a 20 (% del ancho)",
-                "how far it slides when the workspace changes, 0 to 20 (% of the width)",
+                "cuánto se desliza al cambiar de escritorio, de 0 a 20 (% del monitor)",
+                "how far it slides when the workspace changes, 0 to 20 (% of the monitor)",
             ),
+            "parallax-direction" => t("hacia dónde se desliza: horizontal o vertical", "which way it slides: horizontal or vertical"),
+            "parallax-duration" => t("cuánto tarda en deslizarse, de 0.2 a 3 segundos", "how long it takes to slide, 0.2 to 3 seconds"),
             _ => t("de dónde salen grow, outer, ripple, ink, hex y clock: center o cursor", "where grow, outer, ripple, ink, hex and clock start: center or cursor"),
         }
     }
@@ -95,17 +119,17 @@ mod pruebas {
     #[test]
     fn lo_que_se_pone_se_lee_igual() {
         let mut a = Ajustes::default();
-        for (n, v) in [("blur", "40"), ("dim", "15%"), ("parallax", "6"), ("grow-from", "cursor")] {
+        for (n, v) in [("blur", "40"), ("dim", "15%"), ("parallax", "6"), ("parallax-direction", "vertical"), ("parallax-duration", "1.2"), ("grow-from", "cursor")] {
             a.poner(n, v).unwrap();
         }
-        assert_eq!(a, Ajustes { desenfoque: 40, sombra: 15, deslizar: 6, desde_cursor: true });
-        assert_eq!(NOMBRES.map(|n| a.valor(n).unwrap()), ["40", "15", "6", "cursor"]);
+        assert_eq!(a, Ajustes { desenfoque: 40, sombra: 15, deslizar: 6, en_vertical: true, dura_deslizar: 1.2, desde_cursor: true });
+        assert_eq!(NOMBRES.map(|n| a.valor(n).unwrap()), ["40", "15", "6", "vertical", "1.2", "cursor"]);
     }
 
     #[test]
     fn un_valor_malo_no_cambia_nada() {
         let mut a = Ajustes::default();
-        for (n, v) in [("blur", "101"), ("dim", "-1"), ("parallax", "50"), ("grow-from", "arriba"), ("nada", "1")] {
+        for (n, v) in [("blur", "101"), ("dim", "-1"), ("parallax", "50"), ("parallax-direction", "arriba"), ("parallax-duration", "NaN"), ("grow-from", "arriba"), ("nada", "1")] {
             assert!(a.poner(n, v).is_err(), "{n}");
         }
         assert_eq!(a, Ajustes::default());
