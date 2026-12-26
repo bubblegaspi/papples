@@ -74,7 +74,7 @@ pub struct Nivel {
     pub corte: (f32, f32),
     pub paso: Paso,
     pub avance: f32,
-    /// De dónde salen `grow` y `outer`, de 0 a 1.
+    /// De dónde salen `grow` y las que se le parecen, de 0 a 1.
     pub origen: (f32, f32),
 }
 
@@ -96,25 +96,43 @@ pub enum Paso {
     Barrido,
     Onda,
     Lado,
+    Grano,
+    Tinta,
+    Persianas,
+    Panal,
+    Cuadros,
+    Reloj,
+    Gota,
+    Acercar,
+    Deslizar,
 }
 
 impl Paso {
     pub fn de_nombre(nombre: &str) -> Option<Self> {
-        const TODOS: [Paso; 6] = [Paso::Fundido, Paso::Crecer, Paso::Cerrar, Paso::Barrido, Paso::Onda, Paso::Lado];
-        Some(match nombre {
-            "fade" => Self::Fundido,
-            "grow" => Self::Crecer,
-            "outer" => Self::Cerrar,
-            "wipe" => Self::Barrido,
-            "wave" => Self::Onda,
-            "left" => Self::Lado,
-            "random" => {
-                let azar = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_micros());
-                TODOS[azar as usize % TODOS.len()]
-            }
-            _ => return None,
-        })
+        if nombre == "random" {
+            let azar = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_micros());
+            return Some(Self::TODOS[azar as usize % Self::TODOS.len()].1);
+        }
+        Self::TODOS.iter().find(|(n, _)| *n == nombre).map(|(_, p)| *p)
     }
+
+    const TODOS: [(&str, Self); 15] = [
+        ("fade", Self::Fundido),
+        ("grow", Self::Crecer),
+        ("outer", Self::Cerrar),
+        ("wipe", Self::Barrido),
+        ("wave", Self::Onda),
+        ("left", Self::Lado),
+        ("dissolve", Self::Grano),
+        ("ink", Self::Tinta),
+        ("blinds", Self::Persianas),
+        ("hex", Self::Panal),
+        ("pixelate", Self::Cuadros),
+        ("clock", Self::Reloj),
+        ("ripple", Self::Gota),
+        ("zoom", Self::Acercar),
+        ("slide", Self::Deslizar),
+    ];
 }
 
 const VERTICES: &str = "#version 300 es
@@ -125,6 +143,7 @@ void main() {
 }";
 
 /// `d` va de 0 (cambia primero) a 1 (cambia al final), con el borde suavizado. Lo que aún no cambia queda transparente.
+/// `u` es el punto de la textura que se ve en cada sitio. Los números de `paso` son los de `Paso`.
 /// El desenfoque y la sombra van en cada nivel: da lo mismo que ponerlos sobre la mezcla.
 const PIXELES: &str = "#version 300 es
 precision highp float;
@@ -134,21 +153,75 @@ uniform vec2 origen, corte;
 uniform int paso;
 in vec2 p;
 out vec4 color;
+float azar(vec2 v) {
+    return fract(sin(dot(v, vec2(12.9898, 78.233))) * 43758.5453);
+}
+float mancha(vec2 v) {
+    vec2 i = floor(v), f = fract(v);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(azar(i), azar(i + vec2(1, 0)), f.x), mix(azar(i + vec2(0, 1)), azar(i + vec2(1, 1)), f.x), f.y);
+}
+float nube(vec2 v) {
+    float suma = 0.0, peso = 0.5;
+    for (int i = 0; i < 4; i++) {
+        suma += peso * mancha(v);
+        v = v * 2.03 + 17.0;
+        peso *= 0.5;
+    }
+    return clamp((suma - 0.2) / 0.55, 0.0, 1.0);
+}
 void main() {
-    vec2 q = (p - 0.5) * vec2(aspecto, 1.0), r = (p - origen) * vec2(aspecto, 1.0);
-    float lejos = length(max(origen, 1.0 - origen) * vec2(aspecto, 1.0)), d = 0.0, borde = 0.03;
-    if (paso == 1) d = length(r) / lejos;
+    vec2 forma = vec2(aspecto, 1.0), q = (p - 0.5) * forma, r = (p - origen) * forma, u = p;
+    float lejos = length(max(origen, 1.0 - origen) * forma), d = 0.0, borde = 0.03;
+    if (paso == 1 || paso == 12) d = length(r) / lejos;
     if (paso == 2) d = 1.0 - length(r) / lejos;
-    if (paso == 3 || paso == 4) {
+    if (paso == 3 || paso == 4 || paso == 8) {
         vec2 dir = vec2(0.7071, -0.7071), n = vec2(0.7071, 0.7071);
         float largo = (aspecto + 1.0) * 0.7071;
         d = dot(q, dir) / largo + 0.5;
         if (paso == 4) d = (d + sin(dot(q, n) * 16.0) * 0.025 + 0.025) / 1.05;
+        if (paso == 8) d = 0.55 * d + 0.45 * fract(d * 12.0);
     }
     if (paso == 5) d = p.x;
-    float m = paso == 0 ? avance : smoothstep(d, d + borde, avance * (1.0 + borde));
-    if (avance >= 1.0) m = 1.0;
-    vec3 c = texture(fondo, vec2(corte.y + p.x * corte.x, p.y)).rgb;
+    if (paso == 6) {
+        d = azar(floor(q * 180.0));
+        borde = 0.25;
+    }
+    if (paso == 7) d = 0.55 * length(r) / lejos + 0.45 * nube(q * 5.0 + 9.0);
+    if (paso == 9) {
+        // Dos rejillas cruzadas: el centro del hexágono es el más cercano de los dos.
+        vec2 s = vec2(1.0, 1.7320508), g = r * 9.0, a = mod(g, s) - s * 0.5, b = mod(g + s * 0.5, s) - s * 0.5;
+        vec2 c = dot(a, a) < dot(b, b) ? a : b;
+        float dentro = max(abs(c.x), dot(abs(c), vec2(0.5, 0.8660254))) * 2.0;
+        d = 0.72 * min(length(g - c) / 9.0 / lejos, 1.0) + 0.28 * dentro;
+    }
+    if (paso == 11) d = fract(atan(r.x, -r.y) / 6.2831853 + 1.0);
+    float x = avance * (1.0 + borde), luz = 1.0;
+    float m = paso == 0 ? avance : smoothstep(d, d + borde, x);
+    if (paso == 10) {
+        float lado = mix(0.09, 0.002, avance);
+        u = (floor(q / lado) + 0.5) * lado / forma + 0.5;
+        m = smoothstep(0.0, 0.45, avance);
+    }
+    if (paso == 12) {
+        float k = clamp((x - d) / 0.3, 0.0, 1.0);
+        u += r / max(length(r), 1e-4) * sin(k * 12.566) * (1.0 - k) * 0.035 * (1.0 - avance) / forma;
+    }
+    if (paso == 13) {
+        m = smoothstep(0.0, 0.8, avance);
+        u = (p - 0.5) / mix(1.18, 1.0, avance) + 0.5;
+    }
+    if (paso == 14) {
+        // Por delante del borde, su sombra sobre lo de debajo.
+        u.x -= 1.0 - avance;
+        luz = step(0.0, u.x);
+        m = max(luz, 0.45 * smoothstep(-0.09, 0.0, u.x) * (1.0 - avance));
+    }
+    if (avance >= 1.0) {
+        m = luz = 1.0;
+        u = p;
+    }
+    vec3 c = texture(fondo, vec2(corte.y + u.x * corte.x, u.y)).rgb * luz;
     if (desenfoque > 0.0) {
         // El ruido, de menos de un tono, evita que se vean escalones en los degradados.
         float ruido = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
@@ -455,5 +528,18 @@ unsafe fn programa(gl: &glow::Context, pixeles: &str) -> Result<glow::Program, S
         }
         gl.link_program(programa);
         if gl.get_program_link_status(programa) { Ok(programa) } else { Err(gl.get_program_info_log(programa)) }
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::Paso;
+
+    #[test]
+    fn cada_transicion_tiene_su_nombre_y_su_numero() {
+        for (i, (nombre, paso)) in Paso::TODOS.iter().enumerate() {
+            assert_eq!((Paso::de_nombre(nombre), *paso as usize), (Some(*paso), i));
+        }
+        assert!(Paso::de_nombre("random").is_some() && Paso::de_nombre("none").is_none());
     }
 }

@@ -11,7 +11,7 @@ pub struct Ajustes {
     pub sombra: u32,
     /// Cuánto se desliza al cambiar de escritorio, en porcentaje del ancho.
     pub deslizar: u32,
-    /// `grow` y `outer` salen de donde está el cursor, y no del centro.
+    /// `grow`, `outer`, `ripple`, `ink`, `hex` y `clock` salen de donde está el cursor, y no del centro.
     pub desde_cursor: bool,
 }
 
@@ -73,7 +73,7 @@ impl Ajustes {
                 "cuánto se desliza al cambiar de escritorio, de 0 a 20 (% del ancho)",
                 "how far it slides when the workspace changes, 0 to 20 (% of the width)",
             ),
-            _ => t("de dónde salen grow y outer: center o cursor", "where grow and outer start: center or cursor"),
+            _ => t("de dónde salen grow, outer, ripple, ink, hex y clock: center o cursor", "where grow, outer, ripple, ink, hex and clock start: center or cursor"),
         }
     }
 

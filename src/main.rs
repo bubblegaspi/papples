@@ -25,7 +25,8 @@ fn texto_de_ayuda() -> &'static str {
         "\
 papples set [<monitor>] <ruta> [<monitor> <ruta>...]
       pone imágenes o vídeos; sin monitor, o con `all`, en todos
-      --transition none|fade|grow|outer|wipe|wave|left|random   --duration <segundos>
+      --transition none|random|fade|grow|outer|wipe|wave|left|slide|zoom|ripple|ink|hex|blinds|pixelate|dissolve|clock
+      --duration <segundos>
       --focus center|left|right|top|bottom|<x>,<y>   qué parte se queda al recortar (x, y: de 0 a 100)
 papples slideshow [<monitor>] <carpeta> [--every 30m] [--random]   cambia de fondo cada cierto tiempo
       --keep   deja el que se ve hasta el primer cambio
@@ -40,7 +41,8 @@ papples daemon                el proceso que dibuja; `set` lo inicia si hace fal
         "\
 papples set [<monitor>] <path> [<monitor> <path>...]
       shows images or videos; without a monitor, or with `all`, on every one
-      --transition none|fade|grow|outer|wipe|wave|left|random   --duration <seconds>
+      --transition none|random|fade|grow|outer|wipe|wave|left|slide|zoom|ripple|ink|hex|blinds|pixelate|dissolve|clock
+      --duration <seconds>
       --focus center|left|right|top|bottom|<x>,<y>   which part to keep when cropping (x, y: 0 to 100)
 papples slideshow [<monitor>] <folder> [--every 30m] [--random]    changes the wallpaper every so often
       --keep   leaves the current one until the first change

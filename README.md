@@ -42,8 +42,9 @@ papples status                                              # qué se ve en cada
 papples quit
 ```
 
-Transiciones: `none`, `fade`, `grow`, `outer`, `wipe`, `wave`, `left` y `random`. Si se cambia de fondo a media transición, la
-que iba sigue hasta acabar y la nueva empieza encima.
+Transiciones: `none`, `fade`, `grow`, `outer`, `wipe`, `wave`, `left`, `slide`, `zoom`, `ripple`, `ink`, `hex`, `blinds`,
+`pixelate`, `dissolve`, `clock` y `random`. Si se cambia de fondo a media transición, la que iba sigue hasta acabar y la nueva
+empieza encima.
 
 Un monitor que se conecta sin tener nada pedido toma el fondo de `all` o, si no hay, el de otro. Los nombres de los monitores
 salen en `papples status`.
@@ -62,7 +63,7 @@ Todos vienen apagados. Se cambian con `papples config <opción> <valor>`, se apl
 | `blur` | 0 a 100 | desenfoca el fondo mientras haya ventanas abiertas en ese monitor |
 | `dim` | 0 a 100 | lo oscurece mientras haya ventanas abiertas |
 | `parallax` | 0 a 20 | lo desliza al cambiar de escritorio, en porcentaje del ancho |
-| `grow-from` | `center`, `cursor` | de dónde salen las transiciones `grow` y `outer` |
+| `grow-from` | `center`, `cursor` | de dónde salen `grow`, `outer`, `ripple`, `ink`, `hex` y `clock` |
 
 Los cuatro necesitan Hyprland; en otro compositor no hacen nada.
 
