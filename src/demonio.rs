@@ -14,7 +14,7 @@ use calloop::channel::{self, Sender};
 use calloop::generic::Generic;
 use calloop::ping::{self, Ping};
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::{EventLoop, Interest, Mode, PostAction};
+use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use image::RgbaImage;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region};
 use smithay_client_toolkit::output::{OutputHandler, OutputInfo, OutputState};
@@ -26,7 +26,7 @@ use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
 };
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -43,6 +43,12 @@ const TAPADO: Duration = Duration::from_millis(700);
 const REVISION: Duration = Duration::from_millis(500);
 /// Lo más que se hace esperar a quien pone un fondo; `papples` se cansa a los 5 segundos.
 const PACIENCIA: Duration = Duration::from_secs(3);
+/// Cada cuánto se mira si el cursor se movió, cuando está quieto y cuando no. Lo primero solo sirve para darse cuenta:
+/// mientras el fondo se mueve se mira además en cada cuadro, justo antes de dibujarlo.
+const CURSOR_QUIETO: Duration = Duration::from_millis(50);
+const CURSOR_MOVIDO: Duration = Duration::from_millis(8);
+/// Sin moverse este tiempo, el cursor está parado.
+const PARADO: Duration = Duration::from_millis(150);
 /// Cuántas transiciones pueden ir a la vez en un monitor: cada una guarda su fondo en la tarjeta gráfica.
 const A_LA_VEZ: usize = 10;
 
@@ -194,6 +200,45 @@ impl Muelle {
     }
 }
 
+/// Por dónde fue pasando el cursor, para seguirlo con retraso.
+#[derive(Default)]
+struct Rastro {
+    /// Una parada son dos puntos iguales: cuando llegó y la última vez que se vio ahí.
+    puntos: VecDeque<(Instant, (f32, f32))>,
+    /// Cuándo se movió por última vez.
+    movido: Option<Instant>,
+}
+
+impl Rastro {
+    fn apuntar(&mut self, ahora: Instant, donde: (f32, f32)) {
+        let n = self.puntos.len();
+        if n >= 2 && self.puntos[n - 1].1 == donde && self.puntos[n - 2].1 == donde {
+            self.puntos[n - 1].0 = ahora;
+            return;
+        }
+        if self.puntos.back().is_some_and(|p| p.1 != donde) {
+            self.movido = Some(ahora);
+        }
+        self.puntos.push_back((ahora, donde));
+    }
+
+    /// Dónde estaba en ese momento, que no puede ser anterior al de la última pregunta. Entre dos puntos, en línea recta.
+    fn en(&mut self, cuando: Instant) -> Option<(f32, f32)> {
+        while self.puntos.len() > 2 && self.puntos[1].0 <= cuando {
+            self.puntos.pop_front();
+        }
+        let &(t0, a) = self.puntos.front()?;
+        let Some(&(t1, b)) = self.puntos.get(1) else { return Some(a) };
+        let total = t1.saturating_duration_since(t0).as_secs_f32();
+        let va = if total > 0.0 { (cuando.saturating_duration_since(t0).as_secs_f32() / total).min(1.0) } else { 1.0 };
+        Some((a.0 + (b.0 - a.0) * va, a.1 + (b.1 - a.1) * va))
+    }
+
+    fn quieto(&self, ahora: Instant, espera: Duration) -> bool {
+        self.movido.is_none_or(|t| ahora.saturating_duration_since(t) > espera + PARADO)
+    }
+}
+
 /// Un fondo que está apareciendo sobre los anteriores.
 struct Entrada<F> {
     fondo: F,
@@ -263,6 +308,9 @@ struct Capa {
     fondos: Pila<Fuente>,
     /// El sitio del escritorio que se ve, de 0 a 1, y cuánto se notan el desenfoque y la sombra.
     sitio: Muelle,
+    /// Dónde está el cursor en este monitor, a lo ancho y a lo alto, de 0 a 1.
+    raton: [Muelle; 2],
+    con_raton: bool,
     efecto: Suave,
     /// Lo que se pone cuando acabe lo que haya, y de dónde sale.
     despues: Option<(Fuente, Cambio, (f32, f32))>,
@@ -349,6 +397,10 @@ struct App {
     tapados: Vec<String>,
     /// Si lo que se sabe de Hyprland está al día. Cuando nada depende de ello, no se le pregunta.
     al_dia: bool,
+    rastro: Rastro,
+    /// Si ya hay un reloj mirando el cursor.
+    vigilado: bool,
+    bucle: LoopHandle<'static, App>,
     llegadas: Sender<Llegada>,
     ping: Ping,
     fin: Option<i32>,
@@ -419,6 +471,9 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
         bloqueada: false,
         tapados: Vec::new(),
         al_dia: false,
+        rastro: Rastro::default(),
+        vigilado: false,
+        bucle: bucle.clone(),
         llegadas,
         ping,
         fin: None,
@@ -443,8 +498,8 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
         .map_err(|e| error(&e))?;
     bucle
         .insert_source(Timer::from_duration(REVISION), |_, _, app: &mut App| {
-            // Solo se pregunta si hay algún vídeo.
-            app.bloqueada = app.peliculas.iter().any(|p| p.strong_count() > 0) && hypr::bloqueada();
+            // Solo se pregunta si hay algún vídeo o se sigue al cursor.
+            app.bloqueada = (app.ajustes.raton > 0 || app.peliculas.iter().any(|p| p.strong_count() > 0)) && hypr::bloqueada();
             if !app.al_dia && app.importa_hyprland() {
                 app.mirar_escritorios();
             }
@@ -466,6 +521,7 @@ fn arrancar(conexion: Connection, escucha: UnixListener) -> Result<i32, String> 
             })
             .map_err(|e| error(&e))?;
     }
+    app.vigilar_cursor();
     while app.fin.is_none() {
         if let Err(e) = eventos.dispatch(None, &mut app) {
             eprintln!("papples: {}: {e}", t("se perdió la conexión con el compositor", "lost the connection to the compositor"));
@@ -586,7 +642,9 @@ impl App {
             Orden::Ajustes => {
                 let antes = std::mem::replace(&mut self.ajustes, Ajustes::leer());
                 self.mirar_escritorios();
-                if (antes.deslizar, antes.en_vertical) != (self.ajustes.deslizar, self.ajustes.en_vertical) {
+                self.vigilar_cursor();
+                let margen = |a: &Ajustes| (a.deslizar, a.en_vertical, a.raton);
+                if margen(&antes) != margen(&self.ajustes) {
                     self.estrenar_pedidos(&[TODOS.into()], None, None);
                 }
                 self.redibujar();
@@ -710,9 +768,7 @@ impl App {
             // Un monitor que no está o aún no tiene medida toma su fondo al aparecer, con `le_toca`.
             let Some(c) = self.capas.iter().find(|c| c.nombre == monitor && c.medida.0 > 0) else { continue };
             // Para deslizarse hace falta que sobre fondo a los lados.
-            let (ancho, alto) = c.medida;
-            let sobra = |x: u32| x + x * self.ajustes.deslizar / 100;
-            let medida = if self.ajustes.en_vertical { (ancho, sobra(alto)) } else { (sobra(ancho), alto) };
+            let medida = Margen::de(&self.ajustes, c.medida).con(c.medida);
             let ruta = pedido.ruta.clone();
             let fuente = if imagen::es_video(&ruta) { self.pelicula(&pedido, medida).map(Fuente::Video) } else { Ok(Fuente::Imagen(self.foto(&pedido, medida))) };
             match fuente {
@@ -900,7 +956,7 @@ impl App {
     /// Si algo depende de las ventanas o del escritorio: un vídeo o un pase, que paran si los tapan, o los efectos.
     fn importa_hyprland(&self) -> bool {
         let a = &self.ajustes;
-        a.desenfoque > 0 || a.sombra > 0 || a.deslizar > 0 || !self.pases.is_empty() || self.peliculas.iter().any(|p| p.strong_count() > 0)
+        a.desenfoque > 0 || a.sombra > 0 || a.deslizar > 0 || a.raton > 0 || !self.pases.is_empty() || self.peliculas.iter().any(|p| p.strong_count() > 0)
     }
 
     /// Pone al día lo que depende de las ventanas y del escritorio que se ve.
@@ -917,7 +973,8 @@ impl App {
         for i in 0..self.capas.len() {
             let c = &mut self.capas[i];
             let Some(v) = vistas.get(&c.nombre) else { continue };
-            let mueve = match v.sitio {
+            let sobra = Margen::de(&self.ajustes, c.medida).escritorio;
+            let mueve = match v.sitio.map(|x| en_pixeles(x, sobra.0.max(sobra.1))) {
                 Some(x) if self.ajustes.deslizar > 0 && c.fondos.actual().is_some() => c.sitio.ir(x, self.ajustes.dura_deslizar),
                 Some(x) => {
                     c.sitio = Muelle::en(x);
@@ -934,6 +991,66 @@ impl App {
 
     fn cursor(&self) -> Option<(f32, f32)> {
         self.ajustes.desde_cursor.then(hypr::cursor)?
+    }
+
+    // ---- cursor
+
+    fn vigilar_cursor(&mut self) {
+        if self.ajustes.raton == 0 || self.vigilado {
+            return;
+        }
+        let reloj = Timer::immediate();
+        self.vigilado = self
+            .bucle
+            .insert_source(reloj, |_, _, app: &mut App| {
+                if app.ajustes.raton == 0 {
+                    app.vigilado = false;
+                    app.rastro = Rastro::default();
+                    app.capas.iter_mut().for_each(|c| (c.raton, c.con_raton) = ([Muelle::en(0.5); 2], false));
+                    return TimeoutAction::Drop;
+                }
+                if app.bloqueada || app.capas.iter().all(|c| app.tapados.contains(&c.nombre)) {
+                    return TimeoutAction::ToDuration(REVISION);
+                }
+                for i in app.seguir_cursor() {
+                    app.dibujar(i);
+                }
+                let quieto = app.rastro.quieto(Instant::now(), Duration::from_secs_f32(app.ajustes.espera_raton));
+                TimeoutAction::ToDuration(if quieto { CURSOR_QUIETO } else { CURSOR_MOVIDO })
+            })
+            .is_ok();
+    }
+
+    /// Mira dónde está el cursor y hacia dónde lleva eso a cada fondo. Devuelve los que empiezan a moverse o cambian de rumbo.
+    fn seguir_cursor(&mut self) -> Vec<usize> {
+        let espera = Duration::from_secs_f32(self.ajustes.espera_raton);
+        if let Some(donde) = hypr::cursor() {
+            self.rastro.apuntar(Instant::now(), donde);
+        }
+        let ahora = Instant::now();
+        let quieto = self.rastro.quieto(ahora, espera);
+        let Some(cursor) = ahora.checked_sub(espera).and_then(|t| self.rastro.en(t)) else { return Vec::new() };
+        let mut cambian = Vec::new();
+        for (i, c) in self.capas.iter_mut().enumerate() {
+            let Some((x, y)) = en_el_monitor(&self.salidas, &c.salida, cursor) else { continue };
+            let dentro = (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y);
+            // Al salir se queda en el borde por el que se fue.
+            if !(dentro || c.con_raton) || self.tapados.contains(&c.nombre) {
+                continue;
+            }
+            c.con_raton = dentro;
+            let sobra = Margen::de(&self.ajustes, c.medida).raton;
+            let mut cambia = false;
+            for (muelle, x, sobra) in [(0, x, sobra.0), (1, y, sobra.1)].map(|(e, x, s)| (e, x.clamp(0.0, 1.0), s)) {
+                // Parado, en un píxel entero, para que la imagen quede nítida.
+                let x = if quieto || !dentro { en_pixeles(x, sobra) } else { x };
+                cambia |= c.raton[muelle].ir(x, self.ajustes.dura_raton);
+            }
+            if cambia {
+                cambian.push(i);
+            }
+        }
+        cambian
     }
 
     // ---- dibujo
@@ -960,12 +1077,14 @@ impl App {
         if c.fondos.actual().and_then(Fuente::textura).is_none() {
             return;
         }
-        c.sucia = !c.sitio.quieto() || !c.efecto.quieto() || !c.fondos.entran.is_empty();
+        let se_mueve = !c.sitio.quieto() || c.raton.iter().any(|m| !m.quieto());
+        c.sucia = se_mueve || !c.efecto.quieto() || !c.fondos.entran.is_empty();
         let s = c.capa.wl_surface();
         s.frame(&self.qh, FrameCallbackData(s.clone()));
-        let (sitio, medida) = (c.sitio.valor(), c.medida);
+        let (medida, margen) = (c.medida, Margen::de(&self.ajustes, c.medida));
+        let lugar = margen.lugar(c.sitio.valor(), [c.raton[0].valor(), c.raton[1].valor()], !se_mueve);
         let nivel = |f: &Fuente, paso, avance, origen| {
-            Some(Nivel { textura: f.textura()?, corte: corte(medida, f.medida(), sitio), paso, avance, origen })
+            Some(Nivel { textura: f.textura()?, corte: corte(medida, f.medida(), margen.con(medida), lugar), paso, avance, origen })
         };
         let base = c.fondos.base.as_ref().and_then(|f| nivel(f, Paso::Fundido, 1.0, (0.5, 0.5)));
         let negro = nivel(&Fuente::Imagen(self.negro.clone()), Paso::Fundido, 1.0, (0.5, 0.5));
@@ -1010,25 +1129,67 @@ fn curva(x: f32) -> f32 {
     b((menor + mayor) / 2.0, 1.0, 1.0)
 }
 
-/// La parte de una textura que se ve: cuánto a lo ancho y a lo alto, y desde dónde. Sobra por donde sea más larga que
-/// el monitor.
-fn corte(monitor: (u32, u32), textura: (u32, u32), sitio: f32) -> [f32; 4] {
+/// Los píxeles de más que lleva un fondo para poder moverse, a lo ancho y a lo alto.
+#[derive(Clone, Copy)]
+struct Margen {
+    escritorio: (u32, u32),
+    raton: (u32, u32),
+}
+
+impl Margen {
+    fn de(a: &Ajustes, (ancho, alto): (u32, u32)) -> Self {
+        let escritorio = if a.en_vertical { (0, alto * a.deslizar / 100) } else { (ancho * a.deslizar / 100, 0) };
+        Self { escritorio, raton: (ancho * a.raton / 100, alto * a.raton / 100) }
+    }
+
+    fn con(&self, (ancho, alto): (u32, u32)) -> (u32, u32) {
+        (ancho + self.escritorio.0 + self.raton.0, alto + self.escritorio.1 + self.raton.1)
+    }
+
+    /// Qué parte de lo que sobra queda a la izquierda y arriba, sumando los dos movimientos.
+    fn lugar(&self, sitio: f32, raton: [f32; 2], quieto: bool) -> (f32, f32) {
+        let uno = |escritorio: u32, de_raton: u32, raton: f32| {
+            let total = escritorio + de_raton;
+            if total == 0 {
+                return 0.5;
+            }
+            let x = ((sitio * escritorio as f32 + raton * de_raton as f32) / total as f32).clamp(0.0, 1.0);
+            if quieto { en_pixeles(x, total) } else { x }
+        };
+        (uno(self.escritorio.0, self.raton.0, raton[0]), uno(self.escritorio.1, self.raton.1, raton[1]))
+    }
+}
+
+/// El lugar más cercano en el que la imagen cae en píxeles enteros.
+fn en_pixeles(x: f32, sobra: u32) -> f32 {
+    if sobra == 0 { x } else { (x * sobra as f32).round() / sobra as f32 }
+}
+
+/// La parte de una textura que se ve: cuánto a lo ancho y a lo alto, y desde dónde. Si no es la `esperada` (se está
+/// preparando otra), se ve todo lo que cabe con la forma del monitor.
+fn corte(monitor: (u32, u32), textura: (u32, u32), esperada: (u32, u32), lugar: (f32, f32)) -> [f32; 4] {
     if textura.0 <= 1 {
         return [1.0, 1.0, 0.0, 0.0];
     }
-    let forma = (monitor.0 as f32 * textura.1 as f32) / (monitor.1 as f32 * textura.0 as f32);
-    let (ancho, alto, sitio) = (forma.min(1.0), (1.0 / forma).min(1.0), sitio.clamp(0.0, 1.0));
-    [ancho, alto, (1.0 - ancho) * sitio, (1.0 - alto) * sitio]
+    let (ancho, alto) = if textura == esperada {
+        (monitor.0 as f32 / textura.0 as f32, monitor.1 as f32 / textura.1 as f32)
+    } else {
+        let forma = (monitor.0 as f32 * textura.1 as f32) / (monitor.1 as f32 * textura.0 as f32);
+        (forma.min(1.0), (1.0 / forma).min(1.0))
+    };
+    [ancho, alto, (1.0 - ancho) * lugar.0, (1.0 - alto) * lugar.1]
 }
 
 /// Dónde cae el cursor en un monitor, de 0 a 1. En los demás, el borde que le quede más cerca.
 fn origen(salidas: &OutputState, salida: &wl_output::WlOutput, cursor: Option<(f32, f32)>) -> (f32, f32) {
-    let sitio = || {
-        let ((cx, cy), info) = (cursor?, salidas.info(salida)?);
-        let ((x, y), (w, h)) = (info.logical_position?, info.logical_size.filter(|m| m.0 > 0 && m.1 > 0)?);
-        Some((((cx - x as f32) / w as f32).clamp(0.0, 1.0), ((cy - y as f32) / h as f32).clamp(0.0, 1.0)))
-    };
-    sitio().unwrap_or((0.5, 0.5))
+    cursor.and_then(|c| en_el_monitor(salidas, salida, c)).map_or((0.5, 0.5), |(x, y)| (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
+}
+
+/// Un punto de todo el escritorio, medido en un monitor: de 0 a 1 si está dentro.
+fn en_el_monitor(salidas: &OutputState, salida: &wl_output::WlOutput, (cx, cy): (f32, f32)) -> Option<(f32, f32)> {
+    let info = salidas.info(salida)?;
+    let ((x, y), (w, h)) = (info.logical_position?, info.logical_size.filter(|m| m.0 > 0 && m.1 > 0)?);
+    Some(((cx - x as f32) / w as f32, (cy - y as f32) / h as f32))
 }
 
 /// Los píxeles de verdad del monitor, también con escala fraccionaria o girado.
@@ -1116,6 +1277,14 @@ impl CompositorHandler for App {
         if espera.is_some_and(|t| t.elapsed() >= TAPADO) {
             self.revisar_pausas(); // se vuelve a ver: el vídeo sigue enseguida
         }
+        if self.capas[i].raton.iter().any(|m| !m.quieto()) {
+            // La posición de ahora mismo, para que cada cuadro lleve la suya.
+            for j in self.seguir_cursor() {
+                if j != i {
+                    self.dibujar(j);
+                }
+            }
+        }
         if self.capas[i].sucia {
             self.dibujar(i);
         }
@@ -1156,6 +1325,8 @@ impl OutputHandler for App {
             fallo: None,
             fondos: Pila { base: None, entran: Vec::new() },
             sitio: Muelle::en(0.5),
+            raton: [Muelle::en(0.5); 2],
+            con_raton: false,
             efecto: Suave::en(0.0, 0.35),
             despues: None,
             esperando: None,
@@ -1201,13 +1372,55 @@ mod pruebas {
 
     #[test]
     fn solo_se_desliza_lo_que_sobra() {
-        assert_eq!(corte((1920, 1080), (1920, 1080), 1.0), [1.0, 1.0, 0.0, 0.0]);
-        assert_eq!(corte((1920, 1080), (1, 1), 1.0), [1.0, 1.0, 0.0, 0.0]);
-        let casi = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5);
-        assert!(casi(corte((1000, 500), (1250, 500), 1.0), [0.8, 1.0, 0.2, 0.0]));
-        assert!(casi(corte((1000, 500), (1000, 625), 0.5), [1.0, 0.8, 0.0, 0.1]));
-        // Aunque el muelle se pasara un poco, no se sale de la imagen.
-        assert!(casi(corte((1000, 500), (1250, 500), 1.1), [0.8, 1.0, 0.2, 0.0]));
+        let con = |deslizar, en_vertical, raton| Margen::de(&Ajustes { deslizar, en_vertical, raton, ..Default::default() }, (1000, 500));
+        // Lo que se ve, en píxeles de la imagen.
+        let ve = |m: Margen, sitio, raton| {
+            let t = m.con((1000, 500));
+            let c = corte((1000, 500), t, t, m.lugar(sitio, raton, true));
+            [c[0] * t.0 as f32, c[1] * t.1 as f32, c[2] * t.0 as f32, c[3] * t.1 as f32].map(|x| x.round() as u32)
+        };
+        assert_eq!(ve(con(0, false, 0), 1.0, [1.0, 1.0]), [1000, 500, 0, 0]);
+        assert_eq!(ve(con(20, false, 0), 1.0, [0.0, 0.0]), [1000, 500, 200, 0]);
+        assert_eq!(ve(con(20, true, 0), 0.5, [0.0, 0.0]), [1000, 500, 0, 50]);
+        // Cursor arriba a la derecha: se ve la esquina de arriba a la derecha, así que el fondo va abajo a la izquierda.
+        assert_eq!(ve(con(0, false, 10), 0.5, [1.0, 0.0]), [1000, 500, 100, 0]);
+        // Los dos se suman, y aunque un muelle se pasara un poco, no se sale de la imagen.
+        assert_eq!(ve(con(20, true, 10), 1.0, [0.5, 1.0]), [1000, 500, 50, 150]);
+        assert_eq!(ve(con(20, false, 10), 1.1, [1.1, -0.1]), [1000, 500, 300, 0]);
+        // Con una de otra medida, todo lo que cabe; el negro, entero.
+        assert_eq!(corte((1000, 500), (2000, 1000), (1100, 550), (1.0, 1.0)), [1.0, 1.0, 0.0, 0.0]);
+        assert_eq!(corte((1920, 1080), (1, 1), (1920, 1080), (1.0, 1.0)), [1.0, 1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn el_rastro_sigue_al_cursor_con_retraso() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut r = Rastro::default();
+        assert!(r.en(ms(0)).is_none());
+        for (t, x) in [(0, 0.0), (50, 0.0), (500, 0.0), (510, 10.0), (520, 30.0), (600, 30.0)] {
+            r.apuntar(ms(t), (x, 0.0));
+        }
+        assert!(!r.quieto(ms(600), Duration::ZERO) && r.quieto(ms(700), Duration::ZERO) && !r.quieto(ms(700), Duration::from_millis(100)));
+        // La parada no cuenta como parte del camino.
+        let va: Vec<f32> = [100, 499, 505, 510, 515, 560, 900].map(|t| r.en(ms(t)).unwrap().0).into();
+        assert!(va.iter().zip([0.0, 0.0, 5.0, 10.0, 20.0, 30.0, 30.0]).all(|(a, b)| (a - b).abs() < 0.01), "{va:?}");
+        assert!(r.puntos.len() <= 2);
+    }
+
+    #[test]
+    fn seguir_algo_que_se_mueve_es_suave() {
+        // Un destino a 60 pasos por segundo, dibujado a 240: el fondo no tiene que notar los escalones.
+        let (mut m, mut antes, mut pasos) = (Muelle::en(0.0), 0.0, Vec::new());
+        for i in 0..240 {
+            let (donde, velocidad) = m.a_los(1.0 / 240.0);
+            m.salir(donde, velocidad, (i / 4) as f32 / 60.0, 0.4);
+            pasos.push(donde - antes);
+            antes = donde;
+        }
+        let ritmo = &pasos[120..];
+        let (menor, mayor) = ritmo.iter().fold((f32::MAX, 0.0f32), |(a, b), &x| (a.min(x), b.max(x)));
+        assert!(menor > 0.0 && mayor / menor < 1.1, "{menor} {mayor}");
     }
 
     #[test]

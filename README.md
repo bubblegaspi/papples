@@ -65,10 +65,16 @@ Todos vienen apagados. Se cambian con `papples config <opción> <valor>`, se apl
 | `parallax` | 0 a 20 | lo desliza al cambiar de escritorio, en porcentaje del monitor |
 | `parallax-direction` | `horizontal`, `vertical` | hacia dónde lo desliza |
 | `parallax-duration` | 0.2 a 3 | cuántos segundos tarda en llegar (0.8) |
+| `cursor-parallax` | 0 a 20 | lo mueve al contrario que el cursor, en porcentaje del monitor |
+| `cursor-delay` | 0 a 1 | cuántos segundos espera antes de seguirlo (0) |
+| `cursor-duration` | 0.1 a 3 | cuántos segundos tarda en alcanzarlo (0.4): con pocos va pegado, con muchos flota |
 | `grow-from` | `center`, `cursor` | de dónde salen `grow`, `outer`, `ripple`, `ink`, `hex` y `clock` |
 
 El recorrido de `parallax` se reparte entre los escritorios que la configuración de Hyprland pone en cada monitor
 (`workspace_rule` con `monitor`) o, si no pone ninguno, entre diez.
+
+Para seguir al cursor, el fondo se dibuja en cada cuadro mientras se mueve; quieto, a pantalla completa o con la sesión
+bloqueada no se dibuja nada. Los dos movimientos se pueden usar a la vez.
 
 Todos necesitan Hyprland; en otro compositor no hacen nada.
 
