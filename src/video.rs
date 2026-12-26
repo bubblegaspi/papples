@@ -3,6 +3,8 @@
 //! Conectar mpv con la tarjeta gráfica, y soltarlo, tarda unos 100-200 ms. Por eso cada vídeo vive en su
 //! hilo, con un contexto de OpenGL que comparte texturas con el que dibuja, y nadie lo espera: hay tres
 //! texturas, una a la vista, otra con el último cuadro y otra en la que se está pintando.
+//!
+//! De una imagen fija que solo sabe abrir mpv (AVIF, JXL…) queda la textura: lo demás se cierra enseguida.
 
 use glow::HasContext;
 use std::cell::Cell;
@@ -131,6 +133,10 @@ struct Comun {
     libres: Vec<Turno>,
     fallo: Option<String>,
     datos: Datos,
+    /// Era una imagen: su hilo ya terminó, y su única textura es del `Video`.
+    fija: bool,
+    /// El `Video` ya no está.
+    cerrado: bool,
 }
 
 fn abrir(c: &Mutex<Comun>) -> MutexGuard<'_, Comun> {
@@ -194,6 +200,13 @@ impl Video {
 impl Drop for Video {
     fn drop(&mut self) {
         let _ = self.mensajes.send(Mensaje::Cerrar);
+        let mut comun = abrir(&self.comun);
+        comun.cerrado = true;
+        if comun.fija {
+            let nueva = comun.nuevo.take().map(|(textura, _)| textura);
+            // SAFETY: como en `tomar`: es el hilo de quien dibuja, con su contexto activo.
+            unsafe { self.frente.take().into_iter().chain(nueva).for_each(|t| self.gl.delete_texture(t)) }
+        }
     }
 }
 
@@ -263,6 +276,17 @@ fn proyectar(encargo: Encargo, comun: &Mutex<Comun>, avisos: Sender<Mensaje>, re
         }
         // SAFETY: igual que arriba.
         let valla = unsafe { Valla::nueva(&motor.gl) };
+        if !empezo && motor.es_fija() {
+            let mut c = abrir(comun);
+            if !c.cerrado {
+                motor.queda = Some(textura);
+                (c.fija, c.nuevo) = (true, Some((textura, valla)));
+                c.libres.clear();
+                drop(c);
+                avisar();
+            }
+            return;
+        }
         let datos = (cuadros % 15 == 0).then(|| motor.datos(pausa));
         cuadros = cuadros.wrapping_add(1);
         {
@@ -288,6 +312,8 @@ struct Motor {
     dibujo: *mut c_void,
     gl: glow::Context,
     lienzos: [(glow::Texture, glow::Framebuffer); 3],
+    /// La textura que sigue haciendo falta cuando el motor se cierra.
+    queda: Option<glow::Texture>,
     ancho: u32,
     alto: u32,
     en_marcha: bool,
@@ -378,6 +404,7 @@ impl Motor {
                 dibujo,
                 gl,
                 lienzos,
+                queda: None,
                 ancho,
                 alto,
                 en_marcha: false,
@@ -460,6 +487,11 @@ impl Motor {
         }
     }
 
+    /// Una imagen, y no un vídeo ni una animación.
+    fn es_fija(&self) -> bool {
+        self.propiedad(c"current-tracks/video/image").as_deref() == Some("yes")
+    }
+
     /// Cada vuelta del bucle empieza en `start`: tras la primera, eso debe ser el principio.
     fn volver_al_principio(&self) {
         // SAFETY: `mpv` es válido.
@@ -494,7 +526,9 @@ impl Drop for Motor {
             mpv_render_context_free(self.dibujo);
             for (textura, fbo) in self.lienzos {
                 self.gl.delete_framebuffer(fbo);
-                self.gl.delete_texture(textura);
+                if self.queda != Some(textura) {
+                    self.gl.delete_texture(textura);
+                }
             }
             mpv_terminate_destroy(self.mpv);
             libc::malloc_trim(0);
